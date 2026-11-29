@@ -1,5 +1,5 @@
 """
-MSFS Replay v2 - nagrywa lot i pozwala odtworzyć powtórkę zaraz po lądowaniu.
+MSFS Replay - nagrywa lot i pozwala odtworzyć powtórkę zaraz po lądowaniu.
 Działa z MSFS 2024 (i 2020) przez SimConnect.
 
 Instalacja:   pip install SimConnect
@@ -10,11 +10,12 @@ i awarie od przeciążeń, inaczej odtwarzanie może wywołać reset lotu.
 """
 import json
 import os
+import re
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 
 from SimConnect import AircraftEvents, AircraftRequests, SimConnect
 
@@ -32,7 +33,8 @@ POS_VARS = [
 ANGLE_VARS = {"PLANE_PITCH_DEGREES", "PLANE_BANK_DEGREES", "PLANE_HEADING_DEGREES_TRUE"}
 SMOOTH_EXTRA = ["AILERON_POSITION", "ELEVATOR_POSITION", "RUDDER_POSITION"]
 STEP_EXTRA = ["GEAR_HANDLE_POSITION", "FLAPS_HANDLE_PERCENT"]
-ALL_VARS = POS_VARS + SMOOTH_EXTRA + STEP_EXTRA
+TEL_VARS = ["AIRSPEED_INDICATED"]  # tylko do wyświetlania
+ALL_VARS = POS_VARS + SMOOTH_EXTRA + STEP_EXTRA + TEL_VARS
 FREEZE_EVENTS = [
     "FREEZE_LATITUDE_LONGITUDE_SET",
     "FREEZE_ALTITUDE_SET",
@@ -65,8 +67,9 @@ class Replay:
         self.speed = 1.0
         self.snapshot = None
         self.thread = None
-        self.landed_event = False  # flaga dla GUI: lot zakończony lądowaniem
+        self.landed_event = False
         self.auto = False
+        self.tel = (None, None)  # (wysokość ft, prędkość kt)
 
     # ---------- połączenie ----------
     def connect(self):
@@ -106,7 +109,7 @@ class Replay:
             gs = self.get("GROUND_VELOCITY") or 0  # węzły
 
             if self.state == "armed":
-                # czekamy na start: samolot odrywa się od ziemi
+                self.tel = (self.get("PLANE_ALTITUDE"), self.get("AIRSPEED_INDICATED"))
                 if on_ground is not None and not on_ground:
                     airborne_since = airborne_since or time.perf_counter()
                     if time.perf_counter() - airborne_since > 1.0:
@@ -120,11 +123,12 @@ class Replay:
             if v.get("PLANE_LATITUDE") is not None:
                 t0 = t0 if t0 is not None else time.perf_counter()
                 self.frames.append({"t": time.perf_counter() - t0, "v": v})
+                self.tel = (v.get("PLANE_ALTITUDE"), v.get("AIRSPEED_INDICATED"))
 
             if self.auto:
                 if on_ground is not None and not on_ground:
                     was_airborne = True
-                # koniec: po locie, na ziemi, prędkość spadła poniżej 20 kt przez 3 s
+                # koniec: po locie, na ziemi, prędkość poniżej 20 kt przez 3 s
                 if was_airborne and on_ground and gs < 20:
                     slow_since = slow_since or time.perf_counter()
                     if time.perf_counter() - slow_since > 3.0:
@@ -140,7 +144,8 @@ class Replay:
         if len(self.frames) < 2:
             return None
         os.makedirs(SAVE_DIR, exist_ok=True)
-        path = os.path.join(SAVE_DIR, datetime.now().strftime("lot_%Y-%m-%d_%H-%M-%S.json"))
+        name = datetime.now().strftime("lot_%Y-%m-%d_%H-%M-%S") + f"_{int(self.duration())}s.json"
+        path = os.path.join(SAVE_DIR, name)
         self.save(path)
         return path
 
@@ -199,6 +204,7 @@ class Replay:
             val = a["v"].get(name)
             if val is not None:
                 self._set(name, val)
+        self.tel = (a["v"].get("PLANE_ALTITUDE"), a["v"].get("AIRSPEED_INDICATED"))
 
     def _play_loop(self):
         self._freeze(True)
@@ -241,89 +247,225 @@ class Replay:
         self.pos = 0.0
 
 
+# ======================= INTERFEJS =======================
+BG = "#f1efe8"          # tło okna
+CARD = "#ffffff"        # karta
+NEUTRAL = "#f4f3ee"     # pola wewnątrz karty
+BORDER = "#dcdad2"
+TEXT = "#1f1f1e"
+MUTED = "#6b6a65"
+ACCENT = "#185fa5"
+ACCENT_BG = "#e6f1fb"
+DANGER = "#d93025"
+BTN = "#e9e7df"
+OK_BG, OK_FG = "#eaf3de", "#27500a"
+BAD_BG, BAD_FG = "#fcebeb", "#791f1f"
+FONT = "Segoe UI"
+
+
+def fmt(sec):
+    sec = int(max(sec, 0))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
+class RoundButton(tk.Canvas):
+    def __init__(self, parent, size, fill, fg, text, command, font_size=14):
+        super().__init__(parent, width=size, height=size, bg=CARD, highlightthickness=0, cursor="hand2")
+        self.cmd = command
+        self.oval = self.create_oval(2, 2, size - 2, size - 2, fill=fill, outline=fill)
+        self.txt = self.create_text(size / 2, size / 2, text=text, fill=fg,
+                                    font=("Segoe UI Symbol", font_size))
+        self.bind("<Button-1>", lambda e: self.cmd())
+
+    def set_text(self, t):
+        self.itemconfig(self.txt, text=t)
+
+
+class Progress(tk.Canvas):
+    def __init__(self, parent, on_seek):
+        super().__init__(parent, height=16, bg=CARD, highlightthickness=0, cursor="hand2")
+        self.on_seek = on_seek
+        self.frac = 0.0
+        self.dragging = False
+        self.bind("<Configure>", lambda e: self.draw())
+        self.bind("<Button-1>", self._press)
+        self.bind("<B1-Motion>", self._move)
+        self.bind("<ButtonRelease-1>", self._release)
+
+    def draw(self):
+        w = max(self.winfo_width(), 20)
+        self.delete("all")
+        x = 7 + (w - 14) * self.frac
+        self.create_rectangle(7, 6, w - 7, 10, fill=NEUTRAL, outline=BORDER)
+        self.create_rectangle(7, 6, x, 10, fill=ACCENT, outline=ACCENT)
+        self.create_oval(x - 6, 2, x + 6, 14, fill=ACCENT, outline=ACCENT)
+
+    def set(self, frac):
+        if not self.dragging:
+            self.frac = min(max(frac, 0.0), 1.0)
+            self.draw()
+
+    def _pos(self, e):
+        w = max(self.winfo_width() - 14, 1)
+        self.frac = min(max((e.x - 7) / w, 0.0), 1.0)
+        self.draw()
+        self.on_seek(self.frac)
+
+    def _press(self, e):
+        self.dragging = True
+        self._pos(e)
+
+    def _move(self, e):
+        if self.dragging:
+            self._pos(e)
+
+    def _release(self, e):
+        self.dragging = False
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("MSFS Replay v2")
-        self.geometry("520x420")
+        self.title("MSFS Replay")
+        self.geometry("400x730")
+        self.minsize(380, 660)
+        self.configure(bg=BG)
         self.r = Replay()
-        self._seeking = False
+        self.files = []
+        self.speed_labels = {}
 
-        self.status = tk.StringVar(value="Niepołączono")
-        ttk.Label(self, textvariable=self.status, font=("Segoe UI", 11)).pack(pady=8)
+        card = tk.Frame(self, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        card.pack(fill="both", expand=True, padx=14, pady=14)
+        box = tk.Frame(card, bg=CARD)
+        box.pack(fill="both", expand=True, padx=16, pady=14)
 
-        ttk.Button(self, text="Połącz z MSFS", command=self.on_connect).pack()
+        # nagłówek
+        head = tk.Frame(box, bg=CARD)
+        head.pack(fill="x", pady=(0, 12))
+        tk.Label(head, text="\u2708  MSFS Replay", bg=CARD, fg=TEXT,
+                 font=(FONT, 13, "bold")).pack(side="left")
+        self.badge = tk.Label(head, text="Niepołączono", bg=BAD_BG, fg=BAD_FG,
+                              font=(FONT, 9), padx=10, pady=3, cursor="hand2")
+        self.badge.pack(side="right")
+        self.badge.bind("<Button-1>", lambda e: self.try_connect())
 
+        # status
+        st = tk.Frame(box, bg=NEUTRAL)
+        st.pack(fill="x", pady=(0, 14))
+        tk.Label(st, text="Status", bg=NEUTRAL, fg=MUTED, font=(FONT, 9)).pack(pady=(10, 0))
+        self.status = tk.Label(st, text="Połącz z MSFS", bg=NEUTRAL, fg=TEXT, font=(FONT, 16, "bold"))
+        self.status.pack()
+        self.tel = tk.Label(st, text="", bg=NEUTRAL, fg=MUTED, font=(FONT, 10))
+        self.tel.pack(pady=(2, 10))
+
+        # przyciski
+        row = tk.Frame(box, bg=CARD)
+        row.pack(pady=(0, 14))
+        self.b_stop = RoundButton(row, 48, BTN, TEXT, "\u25A0", self.on_stop, 14)
+        self.b_stop.pack(side="left", padx=9)
+        self.b_rec = RoundButton(row, 64, DANGER, "#ffffff", "\u25CF", self.on_record, 22)
+        self.b_rec.pack(side="left", padx=9)
+        self.b_play = RoundButton(row, 48, BTN, TEXT, "\u25B6", self.on_play, 14)
+        self.b_play.pack(side="left", padx=9)
+
+        # pasek postępu
+        self.bar = Progress(box, self.on_seek)
+        self.bar.pack(fill="x")
+        times = tk.Frame(box, bg=CARD)
+        times.pack(fill="x", pady=(2, 10))
+        self.t_left = tk.Label(times, text="00:00", bg=CARD, fg=MUTED, font=(FONT, 9))
+        self.t_left.pack(side="left")
+        self.t_right = tk.Label(times, text="00:00", bg=CARD, fg=MUTED, font=(FONT, 9))
+        self.t_right.pack(side="right")
+
+        # prędkość
+        sp = tk.Frame(box, bg=CARD)
+        sp.pack(pady=(0, 8))
+        for label, val in [("0.5x", 0.5), ("1x", 1.0), ("2x", 2.0), ("4x", 4.0)]:
+            lb = tk.Label(sp, text=label, font=(FONT, 10), padx=11, pady=4, cursor="hand2",
+                          highlightthickness=1)
+            lb.pack(side="left", padx=3)
+            lb.bind("<Button-1>", lambda e, v=val: self.set_speed(v))
+            self.speed_labels[val] = lb
+        self.set_speed(1.0)
+
+        # auto
         self.auto = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            self,
-            text="Auto: nagrywaj od startu do lądowania, potem zapytaj o powtórkę",
-            variable=self.auto,
-        ).pack(pady=6)
+        tk.Checkbutton(box, text="Auto: nagrywaj od startu do lądowania", variable=self.auto,
+                       bg=CARD, fg=TEXT, activebackground=CARD, selectcolor=CARD,
+                       font=(FONT, 9)).pack(pady=(0, 10))
 
-        row = ttk.Frame(self)
-        row.pack()
-        for text, cmd in [
-            ("● Nagrywaj", self.on_record),
-            ("■ Stop", self.on_stop),
-            ("▶ Odtwórz", self.on_play),
-            ("❚❚ Pauza", self.on_pause),
-        ]:
-            ttk.Button(row, text=text, command=cmd).pack(side="left", padx=3, pady=4)
-
-        self.seek = ttk.Scale(self, from_=0, to=1, orient="horizontal", command=self.on_seek)
-        self.seek.pack(fill="x", padx=16, pady=8)
-        self.seek.bind("<ButtonPress-1>", lambda e: setattr(self, "_seeking", True))
-        self.seek.bind("<ButtonRelease-1>", lambda e: setattr(self, "_seeking", False))
-
-        sp = ttk.Frame(self)
-        sp.pack()
-        ttk.Label(sp, text="Prędkość:").pack(side="left")
-        self.speed = tk.StringVar(value="1x")
-        cb = ttk.Combobox(sp, textvariable=self.speed, width=6, state="readonly",
-                          values=["0.25x", "0.5x", "1x", "2x", "4x", "8x"])
-        cb.pack(side="left", padx=6)
-        cb.bind("<<ComboboxSelected>>", self.on_speed)
-
-        ttk.Label(self, text="Zapisane loty (dwuklik = wczytaj):").pack(pady=(12, 2))
-        self.lb = tk.Listbox(self, height=7)
-        self.lb.pack(fill="both", expand=True, padx=16)
+        # lista lotów
+        tk.Label(box, text="Zapisane loty", bg=CARD, fg=MUTED, font=(FONT, 9),
+                 anchor="w").pack(fill="x")
+        self.lb = tk.Listbox(box, height=6, bd=0, relief="flat", font=(FONT, 10),
+                             bg=CARD, fg=TEXT, highlightthickness=1,
+                             highlightbackground=BORDER, highlightcolor=ACCENT,
+                             selectbackground=ACCENT_BG, selectforeground=TEXT, activestyle="none")
+        self.lb.pack(fill="both", expand=True, pady=(4, 8))
         self.lb.bind("<Double-Button-1>", self.on_pick)
-        f = ttk.Frame(self)
-        f.pack(pady=6)
-        ttk.Button(f, text="Zapisz jako…", command=self.on_save).pack(side="left", padx=4)
-        ttk.Button(f, text="Wczytaj…", command=self.on_load).pack(side="left", padx=4)
+        self.lb.bind("<Return>", self.on_pick)
+
+        bot = tk.Frame(box, bg=CARD)
+        bot.pack()
+        tk.Button(bot, text="Zapisz jako…", command=self.on_save, relief="flat", bg=BTN,
+                  fg=TEXT, font=(FONT, 9), padx=10, pady=3).pack(side="left", padx=4)
+        tk.Button(bot, text="Wczytaj…", command=self.on_load, relief="flat", bg=BTN,
+                  fg=TEXT, font=(FONT, 9), padx=10, pady=3).pack(side="left", padx=4)
+
         self.refresh_list()
+        self.after(500, lambda: self.try_connect(silent=True))
         self.tick()
 
+    # ---------- lista lotów ----------
     def refresh_list(self):
         self.lb.delete(0, "end")
-        if os.path.isdir(SAVE_DIR):
-            for n in sorted(os.listdir(SAVE_DIR), reverse=True):
-                if n.endswith(".json"):
-                    self.lb.insert("end", n)
+        self.files = []
+        if not os.path.isdir(SAVE_DIR):
+            return
+        for n in sorted(os.listdir(SAVE_DIR), reverse=True):
+            if not n.endswith(".json"):
+                continue
+            m = re.match(r"lot_(\d{4})-(\d\d)-(\d\d)_(\d\d)-(\d\d)-(\d\d)(?:_(\d+)s)?\.json", n)
+            if m:
+                y, mo, d, h, mi, _, secs = m.groups()
+                dur = fmt(int(secs)) if secs else "--:--"
+                text = f"  {d}.{mo}.{y}, {h}:{mi}        {dur}"
+            else:
+                text = f"  {n}"
+            self.files.append(os.path.join(SAVE_DIR, n))
+            self.lb.insert("end", text)
 
     def on_pick(self, _=None):
         sel = self.lb.curselection()
         if sel:
             self.r.stop()
-            self.r.load(os.path.join(SAVE_DIR, self.lb.get(sel[0])))
+            self.r.load(self.files[sel[0]])
 
-    def on_connect(self):
+    # ---------- akcje ----------
+    def try_connect(self, silent=False):
+        if self.r.sm:
+            return
         try:
             self.r.connect()
-            self.status.set("Połączono z MSFS")
         except Exception as e:
-            messagebox.showerror("Błąd", f"Nie udało się połączyć z MSFS.\nUruchom symulator i lot.\n\n{e}")
+            if not silent:
+                messagebox.showerror(
+                    "Błąd",
+                    f"Nie udało się połączyć z MSFS.\nUruchom symulator i lot, potem kliknij znaczek "
+                    f"\"Niepołączono\" u góry.\n\n{e}")
 
     def need(self):
         if not self.r.sm:
-            messagebox.showinfo("Info", "Najpierw kliknij Połącz z MSFS.")
-            return False
-        return True
+            self.try_connect()
+        return bool(self.r.sm)
 
     def on_record(self):
-        if self.need():
+        if not self.need():
+            return
+        if self.r.state in ("armed", "recording"):
+            self.on_stop()
+        else:
             self.r.start_record(auto=self.auto.get())
 
     def on_stop(self):
@@ -334,28 +476,36 @@ class App(tk.Tk):
             self.refresh_list()
 
     def on_play(self):
-        if self.need():
-            self.r.start_play()
-
-    def on_pause(self):
+        if not self.need():
+            return
         if self.r.state == "playing":
             self.r.state = "paused"
         elif self.r.state == "paused":
             self.r.state = "playing"
+        else:
+            self.r.start_play()
 
-    def on_speed(self, _=None):
-        self.r.speed = float(self.speed.get().rstrip("x"))
+    def set_speed(self, v):
+        self.r.speed = v if hasattr(self, "r") else 1.0
+        for val, lb in self.speed_labels.items():
+            if val == v:
+                lb.config(bg=ACCENT_BG, fg=ACCENT, highlightbackground=ACCENT)
+            else:
+                lb.config(bg=CARD, fg=TEXT, highlightbackground=BORDER)
 
-    def on_seek(self, val):
-        if self._seeking and self.r.duration():
-            self.r.pos = float(val) * self.r.duration()
+    def on_seek(self, frac):
+        if self.r.duration():
+            self.r.pos = frac * self.r.duration()
 
     def on_save(self):
         if not self.r.frames:
             return
-        p = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("Replay", "*.json")])
+        os.makedirs(SAVE_DIR, exist_ok=True)
+        p = filedialog.asksaveasfilename(initialdir=SAVE_DIR, defaultextension=".json",
+                                         filetypes=[("Replay", "*.json")])
         if p:
             self.r.save(p)
+            self.refresh_list()
 
     def on_load(self):
         p = filedialog.askopenfilename(initialdir=SAVE_DIR, filetypes=[("Replay", "*.json")])
@@ -363,24 +513,52 @@ class App(tk.Tk):
             self.r.stop()
             self.r.load(p)
 
+    # ---------- odświeżanie ----------
     def tick(self):
         r = self.r
         if r.landed_event:
             r.landed_event = False
             self.refresh_list()
-            if messagebox.askyesno("Lądowanie", f"Lot zapisany ({r.duration():.0f} s).\nOdtworzyć powtórkę?"):
+            if messagebox.askyesno("Lądowanie", f"Lot zapisany ({fmt(r.duration())}).\nOdtworzyć powtórkę?"):
                 r.start_play()
+
+        if r.sm:
+            self.badge.config(text="Połączono", bg=OK_BG, fg=OK_FG)
+        else:
+            self.badge.config(text="Niepołączono", bg=BAD_BG, fg=BAD_FG)
+
+        dur = r.duration()
         if r.state == "armed":
-            self.status.set("Czekam na start…")
+            self.status.config(text="Czekam na start")
         elif r.state == "recording":
-            self.status.set(f"● Nagrywanie… {r.duration():.0f} s")
-        elif r.state in ("playing", "paused"):
-            icon = "▶" if r.state == "playing" else "❚❚"
-            self.status.set(f"{icon} {r.pos:.1f} / {r.duration():.1f} s")
-            if not self._seeking and r.duration():
-                self.seek.set(r.pos / r.duration())
-        elif r.sm:
-            self.status.set(f"Gotowe. Nagranie w pamięci: {r.duration():.0f} s")
+            self.status.config(text=f"Nagrywanie {fmt(dur)}")
+        elif r.state == "playing":
+            self.status.config(text=f"Powtórka {fmt(r.pos)}")
+        elif r.state == "paused":
+            self.status.config(text=f"Pauza {fmt(r.pos)}")
+        elif dur:
+            self.status.config(text=f"Gotowe, nagranie {fmt(dur)}")
+        else:
+            self.status.config(text="Gotowy" if r.sm else "Połącz z MSFS")
+
+        alt, ias = r.tel
+        if r.state != "idle" and alt is not None:
+            a = f"{alt:,.0f}".replace(",", " ")
+            s = f"{ias:.0f} kt" if ias is not None else "-"
+            self.tel.config(text=f"Wysokość {a} ft      Prędkość {s}")
+        else:
+            self.tel.config(text="")
+
+        self.b_play.set_text("\u275A\u275A" if r.state == "playing" else "\u25B6")
+        self.b_rec.set_text("\u25A0" if r.state in ("armed", "recording") else "\u25CF")
+
+        if r.state in ("playing", "paused"):
+            self.bar.set(r.pos / dur if dur else 0)
+            self.t_left.config(text=fmt(r.pos))
+        else:
+            self.bar.set(0)
+            self.t_left.config(text="00:00")
+        self.t_right.config(text=fmt(dur))
         self.after(100, self.tick)
 
 
