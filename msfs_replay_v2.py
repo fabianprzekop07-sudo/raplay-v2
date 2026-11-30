@@ -21,7 +21,9 @@ from tkinter import filedialog, messagebox, ttk
 
 from SimConnect import AircraftEvents, AircraftRequests, SimConnect
 
-RATE_HZ = 30
+RATE_HZ = 30      # tempo pętli czekania na start
+DENOISE_PASSES = 1  # ile razy wygładzić szum odczytu (pozycja pozioma i orientacja); 0 = wyłączone
+PLAY_HZ = 60      # ile razy na sekundę ustawiamy samolot podczas powtórki
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "MSFS Replay")
 
 POS_VARS = [
@@ -36,6 +38,8 @@ SMOOTH_EXTRA = ["AILERON_POSITION", "ELEVATOR_POSITION", "RUDDER_POSITION"]
 STEP_EXTRA = ["GEAR_HANDLE_POSITION", "FLAPS_HANDLE_PERCENT"]
 TEL_VARS = ["AIRSPEED_INDICATED"]  # tylko do wyświetlania
 ALL_VARS = POS_VARS + SMOOTH_EXTRA + STEP_EXTRA + TEL_VARS
+POS_READ_ORDER = ["PLANE_LATITUDE", "PLANE_LONGITUDE", "PLANE_ALTITUDE",
+                  "PLANE_HEADING_DEGREES_TRUE", "PLANE_PITCH_DEGREES", "PLANE_BANK_DEGREES"]
 # Odczyt jednej zmiennej z biblioteki SimConnect trwa ok. 15-20 ms, więc w każdej
 # próbce czytamy tylko pozę (6 zmiennych), a resztę po jednej na próbkę, na zmianę.
 SLOW_CYCLE = ["AILERON_POSITION", "ELEVATOR_POSITION", "RUDDER_POSITION", "SIM_ON_GROUND",
@@ -49,22 +53,20 @@ FREEZE_EVENTS = [
 
 
 # ---------- interpolacja ----------
-def pchip(ts, ys, t):
-    """Gładka interpolacja BEZ przestrzelenia: wynik nigdy nie wyjdzie poza wartości
-    dwóch sąsiednich próbek (ważne przy wysokości, żeby samolot nie wszedł pod ziemię).
-    ts, ys: cztery kolejne próbki, t leży między 2. a 3."""
+def hermite(ts, ys, t, clamp=None):
+    """Gładka krzywa (ciągła prędkość) przez cztery kolejne próbki; t leży między 2. a 3.
+    clamp: np. 0.15 = wynik może wyjść poza wartości dwóch środkowych próbek najwyżej
+    o 15% ich różnicy. Dla wysokości chroni przed zejściem pod ziemię."""
     h = (ts[2] - ts[1]) or 1e-6
-    d1 = (ys[2] - ys[1]) / h
-    d0 = (ys[1] - ys[0]) / (ts[1] - ts[0]) if ts[1] > ts[0] else d1
-    d2 = (ys[3] - ys[2]) / (ts[3] - ts[2]) if ts[3] > ts[2] else d1
-
-    def tangent(da, db):
-        return 0.0 if da * db <= 0 else 2 * da * db / (da + db)
-
-    m1, m2 = tangent(d0, d1), tangent(d1, d2)
+    m1 = (ys[2] - ys[0]) / (ts[2] - ts[0]) if ts[2] > ts[0] else (ys[2] - ys[1]) / h
+    m2 = (ys[3] - ys[1]) / (ts[3] - ts[1]) if ts[3] > ts[1] else (ys[2] - ys[1]) / h
     u = min(max((t - ts[1]) / h, 0.0), 1.0)
-    return ((2 * u**3 - 3 * u**2 + 1) * ys[1] + (u**3 - 2 * u**2 + u) * h * m1
-            + (-2 * u**3 + 3 * u**2) * ys[2] + (u**3 - u**2) * h * m2)
+    val = ((2 * u**3 - 3 * u**2 + 1) * ys[1] + (u**3 - 2 * u**2 + u) * h * m1
+           + (-2 * u**3 + 3 * u**2) * ys[2] + (u**3 - u**2) * h * m2)
+    if clamp is not None:
+        slack = clamp * abs(ys[2] - ys[1])
+        val = min(max(val, min(ys[1], ys[2]) - slack), max(ys[1], ys[2]) + slack)
+    return val
 
 
 # Kąty z SimConnect (PLANE_*_DEGREES) są w RADIANACH. Pochylenie: dodatnie = nos w dół,
@@ -107,6 +109,64 @@ def slerp(q0, q1, t):
     return tuple(c / n for c in r)
 
 
+def q_mul(a, b):
+    w1, x1, y1, z1 = a
+    w2, x2, y2, z2 = b
+    return (w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2)
+
+
+def q_conj(a):
+    return (a[0], -a[1], -a[2], -a[3])
+
+
+def q_log(q):
+    w, x, y, z = q
+    v = math.sqrt(x * x + y * y + z * z)
+    if v < 1e-9:
+        return (0.0, 0.0, 0.0)
+    k = math.atan2(v, w) / v
+    return (x * k, y * k, z * k)
+
+
+def q_exp(v):
+    x, y, z = v
+    th = math.sqrt(x * x + y * y + z * z)
+    if th < 1e-9:
+        return (1.0, 0.0, 0.0, 0.0)
+    k = math.sin(th) / th
+    return (math.cos(th), x * k, y * k, z * k)
+
+
+def _same_side(ref, q):
+    return q if sum(a * b for a, b in zip(ref, q)) >= 0 else tuple(-c for c in q)
+
+
+def _squad_inner(qp, q, qn):
+    qi = q_conj(q)
+    a, b = q_log(q_mul(qi, qn)), q_log(q_mul(qi, qp))
+    return q_mul(q, q_exp(tuple(-(x + y) / 4 for x, y in zip(a, b))))
+
+
+def squad(q0, q1, q2, q3, t):
+    """Gładka (ciągła prędkość obrotu) interpolacja orientacji między q1 a q2."""
+    q0, q2 = _same_side(q1, q0), _same_side(q1, q2)
+    q3 = _same_side(q2, q3)
+    s1, s2 = _squad_inner(q0, q1, q2), _squad_inner(q1, q2, q3)
+    return slerp(slerp(q1, q2, t), slerp(s1, s2, t), 2 * t * (1 - t))
+
+
+def _hires_timer():
+    """Windows domyślnie 'tyka' co ~15,6 ms; to ustawia 1 ms, żeby powtórka była równa."""
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
+
+
 class Replay:
     def __init__(self):
         self.sm = self.aq = self.ae = None
@@ -122,6 +182,10 @@ class Replay:
         self.rec_hz = 0.0  # ile próbek na sekundę faktycznie nagrywamy
         self._series = {}
         self._series_src = None
+        self._sent = {}
+        self.play_hz = 0.0
+        self._pre = None
+        self._pre_src = None
 
     # ---------- połączenie ----------
     def connect(self):
@@ -173,7 +237,17 @@ class Replay:
                 continue
 
             # poza (6 zmiennych) w każdej próbce, jedna "wolna" zmienna na próbkę
-            v = {n: self.get(n) for n in POS_VARS}
+            # Zmienne czytamy jedna po drugiej, więc każdej grupie dajemy czas faktycznego odczytu:
+            # pozycja = chwila po odczycie długości geograficznej, orientacja = po odczycie pochylenia.
+            t_loop = time.perf_counter()
+            v = {}
+            tp = ta = t_loop
+            for n in POS_READ_ORDER:
+                v[n] = self.get(n)
+                if n == "PLANE_LONGITUDE":
+                    tp = time.perf_counter()
+                elif n == "PLANE_PITCH_DEGREES":
+                    ta = time.perf_counter()
             name = SLOW_CYCLE[cycle % len(SLOW_CYCLE)]
             val = self.get(name)
             slow[name] = val
@@ -183,8 +257,8 @@ class Replay:
 
             now = time.perf_counter()
             if v.get("PLANE_LATITUDE") is not None:
-                t0 = t0 if t0 is not None else now
-                self.frames.append({"t": now - t0, "v": v})
+                t0 = t0 if t0 is not None else t_loop
+                self.frames.append({"t": tp - t0, "ta": ta - t0, "v": v})
                 self.tel = (v.get("PLANE_ALTITUDE"), slow.get("AIRSPEED_INDICATED"))
                 if last_t is not None and now > last_t:
                     self.rec_hz = 0.8 * self.rec_hz + 0.2 * (1.0 / (now - last_t))
@@ -230,6 +304,7 @@ class Replay:
         if len(self.frames) < 2:
             return
         self.stop()
+        self._sent = {}
         self.snapshot = self.read_frame_vars()  # gdzie stoi samolot teraz
         self.pos = 0.0
         self.state = "playing"
@@ -260,62 +335,92 @@ class Replay:
         k = (t - ts[i - 1]) / ((ts[i] - ts[i - 1]) or 1e-6)
         return vs[i - 1] + (vs[i] - vs[i - 1]) * k
 
+    def _put(self, name, val, eps):
+        """Wyślij wartość tylko jeśli zmieniła się o więcej niż eps (mniej wywołań SimConnect)."""
+        last = self._sent.get(name)
+        if last is not None and abs(val - last) <= eps:
+            return
+        self._sent[name] = val
+        self._set(name, val)
+
     def _set(self, name, val):
         try:
             self.aq.set(name, val)
         except Exception:
             pass
 
+    def _prepare(self):
+        """Przygotuj dane do powtórki: kwaterniony i lekkie wygładzenie szumu odczytu.
+        Zmienne są czytane jedna po drugiej (co kilkanaście ms), więc każda próbka ma
+        drobny szum czasowy: ok. 0,3 m w pozycji i ok. 1 stopnia w orientacji. Przy ~10
+        próbkach na sekundę to widać jako lekkie szarpanie."""
+        fr = [f for f in self.frames if all(f["v"].get(k) is not None for k in POS_VARS)]
+        ts = [f["t"] for f in fr]
+        tsa = [f.get("ta", f["t"]) for f in fr]   # starsze nagrania nie mają osobnego czasu orientacji
+        lat = [f["v"]["PLANE_LATITUDE"] for f in fr]
+        lon = [f["v"]["PLANE_LONGITUDE"] for f in fr]
+        alt = [f["v"]["PLANE_ALTITUDE"] for f in fr]
+        qs = [euler_to_quat(f["v"]["PLANE_HEADING_DEGREES_TRUE"], f["v"]["PLANE_PITCH_DEGREES"],
+                            f["v"]["PLANE_BANK_DEGREES"]) for f in fr]
+        for i in range(1, len(qs)):
+            qs[i] = _same_side(qs[i - 1], qs[i])
+        for _ in range(DENOISE_PASSES if len(fr) >= 3 else 0):
+            lat2, lon2, q2 = lat[:], lon[:], qs[:]
+            for i in range(1, len(fr) - 1):
+                lat2[i] = (lat[i - 1] + 2 * lat[i] + lat[i + 1]) / 4
+                lon2[i] = (lon[i - 1] + 2 * lon[i] + lon[i + 1]) / 4
+                q2[i] = slerp(slerp(qs[i - 1], qs[i + 1], 0.5), qs[i], 0.5)
+            lat, lon, qs = lat2, lon2, q2   # wysokość zostaje bez zmian (ochrona przed ziemią)
+        self._pre = (ts, tsa, lat, lon, alt, qs)
+        self._pre_src = (id(self.frames), len(self.frames))
+
+    @staticmethod
+    def _bracket(ts, t):
+        n = len(ts)
+        lo = min(max(bisect.bisect_right(ts, t) - 1, 0), n - 2)
+        hi = lo + 1
+        k = min(max((t - ts[lo]) / ((ts[hi] - ts[lo]) or 1e-6), 0.0), 1.0)
+        return (max(lo - 1, 0), lo, hi, min(hi + 1, n - 1)), k
+
     def _apply(self, t):
-        fr = self.frames
-        lo, hi = 0, len(fr) - 1
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            if fr[mid]["t"] <= t:
-                lo = mid
-            else:
-                hi = mid
-        i0 = max(lo - 1, 0)
-        i3 = min(hi + 1, len(fr) - 1)
-        a, b = fr[lo], fr[hi]
-        k = min(max((t - a["t"]) / ((b["t"] - a["t"]) or 1e-6), 0.0), 1.0)
+        if self._pre_src != (id(self.frames), len(self.frames)):
+            self._prepare()
+        ts, tsa, lat, lon, alt, qs = self._pre
+        if len(ts) < 2:
+            return
 
-        # pozycja: gładka krzywa bez przestrzelenia (nie schodzi pod ziemię)
-        ts4 = [fr[i]["t"] for i in (i0, lo, hi, i3)]
-        alt_now = None
-        for name in ("PLANE_LATITUDE", "PLANE_LONGITUDE", "PLANE_ALTITUDE"):
-            ys = [fr[i]["v"].get(name) for i in (i0, lo, hi, i3)]
-            if any(y is None for y in ys):
-                continue
-            val = pchip(ts4, ys, t)
-            if name == "PLANE_ALTITUDE":
-                alt_now = val
-            self._set(name, val)
+        # pozycja: gładka krzywa; wysokość z ograniczeniem przestrzelenia (nie schodzi pod ziemię)
+        idx, _ = self._bracket(ts, t)
+        t4 = [ts[j] for j in idx]
+        self._set("PLANE_LATITUDE", hermite(t4, [lat[j] for j in idx], t))
+        self._set("PLANE_LONGITUDE", hermite(t4, [lon[j] for j in idx], t))
+        alt_now = hermite(t4, [alt[j] for j in idx], t, clamp=0.15)
+        self._set("PLANE_ALTITUDE", alt_now)
 
-        # orientacja: kwaterniony (najkrótszy obrót, bez fałszywych beczek)
-        try:
-            ka, kb = a["v"], b["v"]
-            qa = euler_to_quat(ka["PLANE_HEADING_DEGREES_TRUE"], ka["PLANE_PITCH_DEGREES"], ka["PLANE_BANK_DEGREES"])
-            qb = euler_to_quat(kb["PLANE_HEADING_DEGREES_TRUE"], kb["PLANE_PITCH_DEGREES"], kb["PLANE_BANK_DEGREES"])
-            psi, theta, phi = quat_to_euler(slerp(qa, qb, k))
-            self._set("PLANE_HEADING_DEGREES_TRUE", psi)
-            self._set("PLANE_PITCH_DEGREES", theta)
-            self._set("PLANE_BANK_DEGREES", phi)
-        except (KeyError, TypeError):
-            pass
+        # orientacja: kwaterniony + squad (najkrótszy obrót i płynna prędkość obrotu)
+        idx, k = self._bracket(tsa, t)
+        psi, theta, phi = quat_to_euler(squad(qs[idx[0]], qs[idx[1]], qs[idx[2]], qs[idx[3]], k))
+        self._set("PLANE_HEADING_DEGREES_TRUE", psi)
+        self._set("PLANE_PITCH_DEGREES", theta)
+        self._set("PLANE_BANK_DEGREES", phi)
+
+        # stery i podwozie zmieniają się rzadko: wysyłamy tylko gdy się zmienią
         for name in SMOOTH_EXTRA:
             val = self.sample(name, t)
             if val is not None:
-                self._set(name, val)
+                self._put(name, val, 0.01)
         for name in STEP_EXTRA:
             val = self.sample(name, t, step=True)
             if val is not None:
-                self._set(name, val)
+                self._put(name, val, 0.5)
         self.tel = (alt_now, self.sample("AIRSPEED_INDICATED", t, step=True))
 
     def _play_loop(self):
         self._freeze(True)
+        period = 1.0 / PLAY_HZ
         last = time.perf_counter()
+        next_t = last
+        cnt, hz_t0 = 0, last
         while self.state in ("playing", "paused"):
             now = time.perf_counter()
             dt, last = now - last, now
@@ -324,7 +429,22 @@ class Replay:
             self._apply(self.pos)
             if self.state == "playing" and self.pos >= self.duration():
                 break
-            time.sleep(1 / RATE_HZ)
+
+            # pomiar: ile razy na sekundę naprawdę ustawiamy samolot
+            cnt += 1
+            if now - hz_t0 >= 1.0:
+                self.play_hz = cnt / (now - hz_t0)
+                cnt, hz_t0 = 0, now
+
+            # równe tempo: śpimy prawie do końca, resztę (<1,5 ms) czekamy aktywnie
+            next_t += period
+            delay = next_t - time.perf_counter()
+            if delay < -0.1:          # zostaliśmy w tyle: nie nadrabiaj lawiną klatek
+                next_t = time.perf_counter()
+            elif delay > 0.0015:
+                time.sleep(delay - 0.0015)
+            while time.perf_counter() < next_t:
+                pass
         self._finish()
 
     def _finish(self):
@@ -447,6 +567,7 @@ def card(parent, **kw):
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
+        _hires_timer()
         self.title("MSFS Replay")
         self.geometry("420x790")
         self.resizable(False, False)
@@ -693,7 +814,7 @@ class App(tk.Tk):
             label, color, big = "\u25CF  NAGRYWANIE", DANGER, fmt(dur)
             sub = f"{r.rec_hz:.0f} próbek / s"
         elif r.state == "playing":
-            label, color, big, sub = "\u25B6  POWTÓRKA", ACCENT, fmt(r.pos), f"z {fmt(dur)}"
+            label, color, big, sub = "\u25B6  POWTÓRKA", ACCENT, fmt(r.pos), f"z {fmt(dur)}   \u00B7   {r.play_hz:.0f} aktualizacji / s"
         elif r.state == "paused":
             label, color, big, sub = "\u275A\u275A  PAUZA", AMBER, fmt(r.pos), f"z {fmt(dur)}"
         elif dur:
