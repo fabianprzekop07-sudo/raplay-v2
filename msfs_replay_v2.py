@@ -44,7 +44,7 @@ POS_READ_ORDER = ["PLANE_LATITUDE", "PLANE_LONGITUDE", "PLANE_ALTITUDE",
 # próbce czytamy tylko pozę (6 zmiennych), a resztę po jednej na próbkę, na zmianę.
 SLOW_CYCLE = ["AILERON_POSITION", "ELEVATOR_POSITION", "RUDDER_POSITION", "SIM_ON_GROUND",
               "GROUND_VELOCITY", "GEAR_HANDLE_POSITION", "FLAPS_HANDLE_PERCENT",
-              "AIRSPEED_INDICATED"]
+              "SIM_ON_GROUND", "AIRSPEED_INDICATED"]
 FREEZE_EVENTS = [
     "FREEZE_LATITUDE_LONGITUDE_SET",
     "FREEZE_ALTITUDE_SET",
@@ -158,6 +158,156 @@ def squad(q0, q1, q2, q3, t):
     return slerp(slerp(q1, q2, t), slerp(s1, s2, t), 2 * t * (1 - t))
 
 
+TD_VAR = "PLANE_TOUCHDOWN_NORMAL_VELOCITY"   # zmienna MSFS: prędkość pionowa przy dotknięciu (ft/s)
+
+# (górna granica fpm, nazwa, klucz koloru)
+LANDING_GRADES = [
+    (100, "Idealnie", "good"),
+    (200, "Gładko", "good"),
+    (300, "Dobrze", "fine"),
+    (450, "Twardo", "warn"),
+    (650, "Bardzo twardo", "bad"),
+    (10**9, "Uderzenie", "bad"),
+]
+
+
+def landing_grade(fpm):
+    for limit, name, color in LANDING_GRADES:
+        if fpm <= limit:
+            return name, color
+    return LANDING_GRADES[-1][1], LANDING_GRADES[-1][2]
+
+
+FLOAT_FT = 10.0   # "unoszenie": czas spędzony niżej niż tyle stóp nad miejscem dotknięcia
+OVERLAY_LANG = "en"   # "en" = jak w X-Plane 12, "pl" = po polsku
+OVERLAY_SCALE = 1.0   # wielkość napisu na ekranie (np. 1.4 = większy)
+
+OVERLAY_TEXT = {
+    "en": {"vs": "Vertical Speed", "nose": "Nose", "float": "Float", "deg": "deg/sec", "secs": "secs",
+           "g": "G",
+           "flares": ["No flare", "Weak flare", "Good flare", "Very good flare", "Perfect flare"],
+           "verdicts": ["BUTTER!", "VERY GOOD LANDING!", "GREAT LANDING!", "GOOD LANDING", "ACCEPTABLE",
+                 "HARD LANDING!", "VERY HARD LANDING!", "WASTED!"],
+           "src": {"est": "estimated from altitude", "sim": "", "test": ""}},
+    "pl": {"vs": "Prędkość pionowa", "nose": "Nos", "float": "Unoszenie", "deg": "°/s", "secs": "s",
+           "g": " G",
+           "flares": ["Brak wyrównania", "Słabe wyrównanie", "Dobre wyrównanie",
+                      "Bardzo dobre wyrównanie", "Idealne wyrównanie"],
+           "verdicts": ["MASŁO!", "BARDZO DOBRE LĄDOWANIE!", "ŚWIETNE LĄDOWANIE!", "DOBRE LĄDOWANIE",
+                 "AKCEPTOWALNE", "TWARDE LĄDOWANIE!", "BARDZO TWARDE LĄDOWANIE!", "ROZBITY!"],
+           "src": {"est": "szacunek z wysokości", "sim": "", "test": ""}},
+}
+VERDICT_LIMITS = [100, 150, 200, 250, 300, 450, 650]  # fpm: do 100 = pierwszy napis itd.
+VERDICT_COLORS = ["#ffff00", "#ffff00", "#ffff00", "#ffffff", "#ffffff", "#ffa500", "#ff7a30", "#ff4040"]
+FLARE_LIMITS = [0.15, 0.40, 0.65, 0.85]               # o ile zmniejszyło się opadanie przed dotknięciem
+
+
+def _landing_details(frames, T, ground, fpm):
+    """Unoszenie, zmiana nosa i jakość wyrównania, liczone z nagrania/bufora."""
+    out = {}
+    alts = [(f["t"], f["v"]["PLANE_ALTITUDE"]) for f in frames
+            if f["v"].get("PLANE_ALTITUDE") is not None and T - 25.0 <= f["t"] <= T]
+    if len(alts) >= 2:
+        t_f = next((t for t, a in reversed(alts) if a - ground > FLOAT_FT), None)
+        out["float"] = round(T - (t_f if t_f is not None else alts[0][0]), 2)
+    pitch = [(f["t"], -math.degrees(f["v"]["PLANE_PITCH_DEGREES"])) for f in frames
+             if f["v"].get("PLANE_PITCH_DEGREES") is not None and T - 0.5 <= f["t"] <= T]
+    if len(pitch) >= 2:                                   # stopnie/s, dodatnie = nos w górę
+        (t1, p1), (t2, p2) = pitch[0], pitch[-1]
+        out["nose"] = round((p2 - p1) / ((t2 - t1) or 1e-6), 2)
+    # wyrównanie: opadanie tuż przed wyrównaniem (15-55 ft nad miejscem dotknięcia) kontra opadanie przy dotknięciu
+    band = []
+    for t, a in reversed(alts):
+        h = a - ground
+        if h > 55.0:
+            break
+        if h >= 15.0:
+            band.append((t, a))
+    band.reverse()
+    if len(band) >= 2 and band[-1][0] - band[0][0] >= 0.3:
+        ref = (band[0][1] - band[-1][1]) / (band[-1][0] - band[0][0]) * 60.0
+        if ref >= 150.0:
+            out["flare"] = sum(1.0 - fpm / ref >= lim for lim in FLARE_LIMITS)
+    return out
+
+
+def analyze_landing(frames):
+    """Wyznacz parametry pierwszego lądowania z nagrania lub bufora.
+    Prędkość opadania bierze z odczytu symulatora (dokładna), a gdy go brak, szacuje z wysokości.
+    Zwraca słownik: fpm, fpm_f, source ("sim" | "est"), t, oraz g, nose, float, flare (gdy da się policzyć),
+    albo None, gdy nie było lądowania."""
+    air, t_air, t_on, sim_fpm = False, None, None, None
+    for f in frames:
+        og = f["v"].get("SIM_ON_GROUND")
+        if og is not None:
+            if t_on is None:
+                if not og:
+                    air, t_air = True, f["t"]
+                elif air:
+                    t_on = f["t"]
+        if t_on is not None and sim_fpm is None:
+            val = f["v"].get(TD_VAR)
+            if val is not None and f["t"] >= t_on:
+                fpm = abs(val) * 60.0                      # ft/s -> ft/min
+                if 1.0 <= fpm <= 4000.0:                   # odrzuć wartości śmieciowe / puste
+                    sim_fpm = fpm
+    if t_on is None:
+        return None
+
+    lo = min(t_air if t_air is not None else t_on, t_on) - 1.0
+    pts = [(f["t"], f["v"]["PLANE_ALTITUDE"]) for f in frames
+           if f["v"].get("PLANE_ALTITUDE") is not None and lo <= f["t"] <= t_on + 1.0]
+    ground, touch, est_fpm = None, t_on, None
+    if len(pts) >= 3:
+        ground = min(a for _, a in pts)
+        touch = next((t for t, a in pts if a <= ground + 0.6), t_on)
+        seg = []
+        for width in (0.2, 0.5):          # gęste dane: krótkie okno; rzadkie: dłuższe
+            seg = [(t, a) for t, a in pts if touch - width <= t < touch]
+            if len(seg) >= 3 or width == 0.5:
+                break
+        if len(seg) < 2:
+            seg = [(t, a) for t, a in pts if touch - 0.5 <= t <= touch]
+        if len(seg) >= 2:
+            (t1, a1), (t2, a2) = seg[0], seg[-1]
+            est_fpm = max(0.0, -(a2 - a1) / ((t2 - t1) or 1e-6) * 60.0)
+    if sim_fpm is None and est_fpm is None:
+        return None
+    value = sim_fpm if sim_fpm is not None else est_fpm
+    res = {"fpm": round(value), "fpm_f": round(value, 2),
+           "source": "sim" if sim_fpm is not None else "est", "t": touch}
+    gs = [f["v"]["G_FORCE"] for f in frames
+          if f["v"].get("G_FORCE") is not None and t_on - 0.1 <= f["t"] <= t_on + 1.0]
+    if gs:
+        res["g"] = round(max(gs), 2)
+    if ground is not None:
+        res.update(_landing_details(frames, touch, ground, value))
+    return res
+
+
+def overlay_lines(ld, lang=None):
+    """Teksty okienka po lądowaniu (układ jak w X-Plane 12): (linie, napis oceny, kolor oceny)."""
+    T = OVERLAY_TEXT[lang or OVERLAY_LANG]
+    src = ld.get("source")
+    fpm_i = ld["fpm"]
+    shown = f"{ld.get('fpm_f', fpm_i):.2f}" if src in ("sim", "test") else f"{fpm_i}"
+    line1 = f"{T['vs']}: {'≈' if src == 'est' else ''}{'-' if fpm_i else ''}{shown}FPM"
+    if ld.get("g") is not None:
+        line1 += f" / {ld['g']:.2f}{T['g']}"
+    lines = [line1]
+    if ld.get("flare") is not None:
+        lines.append(T["flares"][ld["flare"]])
+    parts = []
+    if ld.get("nose") is not None:
+        parts.append(f"{T['nose']}: {ld['nose']:.2f} {T['deg']}")
+    if ld.get("float") is not None:
+        parts.append(f"{T['float']}: {ld['float']:.2f} {T['secs']}")
+    if parts:
+        lines.append(" | ".join(parts))
+    k = sum(fpm_i > lim for lim in VERDICT_LIMITS)
+    return lines, T["verdicts"][k], VERDICT_COLORS[k]
+
+
 def _hires_timer():
     """Windows domyślnie 'tyka' co ~15,6 ms; to ustawia 1 ms, żeby powtórka była równa."""
     try:
@@ -186,16 +336,25 @@ class Replay:
         self.play_hz = 0.0
         self._pre = None
         self._pre_src = None
+        self.landing = None   # wynik analyze_landing
+        self.td_event = None  # ustawiane przy dotknięciu, odbiera je okno (nakładka)
+        self.sim_lock = threading.RLock()   # tylko jeden wątek naraz rozmawia z SimConnect
+        self._mon = None
+        self.closing = False
 
     # ---------- połączenie ----------
     def connect(self):
         self.sm = SimConnect()
         self.aq = AircraftRequests(self.sm, _time=int(1000 / RATE_HZ))
         self.ae = AircraftEvents(self.sm)
+        if self._mon is None:
+            self._mon = threading.Thread(target=self._monitor_loop, daemon=True)
+            self._mon.start()
 
     def get(self, name):
         try:
-            return self.aq.get(name)
+            with self.sim_lock:
+                return self.aq.get(name)
         except Exception:
             return None
 
@@ -209,6 +368,7 @@ class Replay:
     def start_record(self, auto=False):
         self.stop()
         self.frames = []
+        self.landing = None
         self.auto = auto
         self.state = "armed" if auto else "recording"
         self.landed_event = False
@@ -222,6 +382,7 @@ class Replay:
         was_airborne = False
         slow = {n: None for n in SLOW_CYCLE}
         cycle = 0
+        td_pending = False
         last_t = None
         while self.state in ("armed", "recording"):
             if self.state == "armed":
@@ -255,10 +416,30 @@ class Replay:
                 v[name] = val
             cycle += 1
 
+            # lądowanie: gdy po locie wykryjemy kontakt z ziemią, raz odczytaj prędkość przy dotknięciu
+            og_now = slow.get("SIM_ON_GROUND")
+            touch_now = False
+            if og_now is not None and not og_now:
+                td_pending = True
+            elif og_now and td_pending:
+                td_val = self.get(TD_VAR)
+                if td_val is not None:
+                    v[TD_VAR] = td_val
+                g_val = self.get("G_FORCE")
+                if g_val is not None:
+                    v["G_FORCE"] = g_val
+                td_pending = False
+                touch_now = True
+
             now = time.perf_counter()
             if v.get("PLANE_LATITUDE") is not None:
                 t0 = t0 if t0 is not None else t_loop
                 self.frames.append({"t": tp - t0, "ta": ta - t0, "v": v})
+                if touch_now:
+                    res = analyze_landing(self.frames)
+                    if res:
+                        self.landing = res
+                        self.td_event = dict(res)
                 self.tel = (v.get("PLANE_ALTITUDE"), slow.get("AIRSPEED_INDICATED"))
                 if last_t is not None and now > last_t:
                     self.rec_hz = 0.8 * self.rec_hz + 0.2 * (1.0 / (now - last_t))
@@ -280,10 +461,62 @@ class Replay:
                 else:
                     slow_since = None
 
+    def _monitor_loop(self):
+        """Wykrywa lądowania także bez nagrywania (ok. 20 odczytów na sekundę) i ustawia td_event."""
+        buf = []
+        air_since = None
+        airborne = False
+        post_t = None
+        while not self.closing:
+            if self.state != "idle" or not self.sm:
+                buf, air_since, airborne, post_t = [], None, False, None
+                time.sleep(0.2)
+                continue
+            og = self.get("SIM_ON_GROUND")
+            alt = self.get("PLANE_ALTITUDE")
+            pitch = self.get("PLANE_PITCH_DEGREES")
+            now = time.perf_counter()
+            if og is None or alt is None:
+                time.sleep(0.1)
+                continue
+            v = {"SIM_ON_GROUND": og, "PLANE_ALTITUDE": alt}
+            if pitch is not None:
+                v["PLANE_PITCH_DEGREES"] = pitch
+            if post_t is not None:                 # po dotknięciu zbieramy jeszcze przeciążenie (G)
+                g = self.get("G_FORCE")
+                if g is not None:
+                    v["G_FORCE"] = g
+            buf.append({"t": now, "v": v})
+            while buf and now - buf[0]["t"] > 25.0:
+                buf.pop(0)
+            if post_t is None:
+                if not og:
+                    air_since = air_since or now
+                    if now - air_since > 3.0:      # co najmniej 3 s w powietrzu, żeby to był lot
+                        airborne = True
+                else:
+                    if airborne:
+                        tdv = self.get(TD_VAR)
+                        if tdv is not None:
+                            v[TD_VAR] = tdv
+                        g = self.get("G_FORCE")
+                        if g is not None:
+                            v["G_FORCE"] = g
+                        post_t = now
+                    air_since = None
+            elif now - post_t >= 0.4:
+                res = analyze_landing(buf)
+                if res:
+                    self.landing = res
+                    self.td_event = dict(res)
+                airborne, post_t, air_since = False, None, None
+            time.sleep(0.02)
+
     def autosave(self):
         if len(self.frames) < 2:
             return None
         os.makedirs(SAVE_DIR, exist_ok=True)
+        self.landing = analyze_landing(self.frames)
         name = datetime.now().strftime("lot_%Y-%m-%d_%H-%M-%S") + f"_{int(self.duration())}s.json"
         path = os.path.join(SAVE_DIR, name)
         self.save(path)
@@ -293,7 +526,8 @@ class Replay:
     def _freeze(self, on):
         for ev in FREEZE_EVENTS:
             try:
-                self.ae.find(ev)(1 if on else 0)
+                with self.sim_lock:
+                    self.ae.find(ev)(1 if on else 0)
             except Exception:
                 pass
 
@@ -345,7 +579,8 @@ class Replay:
 
     def _set(self, name, val):
         try:
-            self.aq.set(name, val)
+            with self.sim_lock:
+                self.aq.set(name, val)
         except Exception:
             pass
 
@@ -466,11 +701,13 @@ class Replay:
     # ---------- pliki ----------
     def save(self, path):
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"rate": RATE_HZ, "frames": self.frames}, f)
+            json.dump({"rate": RATE_HZ, "landing": self.landing, "frames": self.frames}, f)
 
     def load(self, path):
         with open(path, encoding="utf-8") as f:
-            self.frames = json.load(f)["frames"]
+            data = json.load(f)
+        self.frames = data["frames"]
+        self.landing = data.get("landing") or analyze_landing(self.frames)
         self.pos = 0.0
 
 
@@ -492,6 +729,7 @@ BTN = "#16233a"
 BTN_BORDER = "#26364f"
 TRACK = "#1a2740"
 OK_BG, OK_FG = "#0f2f24", "#34d399"
+GRADE_COLORS = {"good": "#34d399", "fine": "#38bdf8", "warn": "#fbbf24", "bad": "#f87171"}
 BAD_BG, BAD_FG = "#3a1620", "#f87171"
 FONT = "Segoe UI"
 MONO = "Consolas"
@@ -564,15 +802,87 @@ def card(parent, **kw):
     return tk.Frame(parent, bg=CARD, highlightbackground=BORDER, highlightthickness=1, **kw)
 
 
+class LandingOverlay(tk.Toplevel):
+    """Okienko po lądowaniu na środku ekranu, w układzie jak w X-Plane 12: szaro-niebieskie
+    półprzezroczyste tło, biały tekst i kolorowa ocena (np. BUTTER!). Znika samo.
+    Działa nad grą w trybie okno / okno bez ramki; w prawdziwym pełnym ekranie Windows
+    może je zasłonić."""
+    SHOW_MS = 8000
+    SLATE = "#7a8794"
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=self.SLATE)
+        sc = OVERLAY_SCALE
+        self.body = tk.Label(self, bg=self.SLATE, fg="#ffffff", justify="center",
+                             font=("Arial", max(8, round(11 * sc))))
+        self.body.pack(padx=int(26 * sc), pady=(int(12 * sc), 0))
+        self.verdict = tk.Label(self, bg=self.SLATE, fg="#ffff00",
+                                font=("Arial", max(8, round(12 * sc)), "bold"))
+        self.verdict.pack(padx=int(26 * sc), pady=(int(14 * sc), int(12 * sc)))
+        self._timers = []
+        self._styled = False
+
+    def _no_focus(self):
+        """Okno nie zabiera fokusu grze i nie reaguje na kliknięcia (Windows)."""
+        if self._styled:
+            return
+        self._styled = True
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            hwnd = u.GetParent(self.winfo_id()) or self.winfo_id()
+            style = u.GetWindowLongW(hwnd, -20)
+            u.SetWindowLongW(hwnd, -20, style | 0x08000000 | 0x00000080 | 0x00000020)
+        except Exception:
+            pass
+
+    def show(self, ld):
+        for t in self._timers:
+            self.after_cancel(t)
+        self._timers = []
+        lines, verdict, color = overlay_lines(ld)
+        self.body.config(text="\n".join(lines))
+        self.verdict.config(text=verdict, fg=color)
+        self.update_idletasks()
+        w, h = self.winfo_reqwidth(), self.winfo_reqheight()
+        x = (self.winfo_screenwidth() - w) // 2
+        y = (self.winfo_screenheight() - h) // 2
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        try:
+            self.attributes("-topmost", True)
+            self.attributes("-alpha", 0.92)
+        except tk.TclError:
+            pass
+        self.deiconify()
+        self.lift()
+        self._no_focus()
+        self._timers.append(self.after(self.SHOW_MS - 1200, lambda: self._fade(0.92)))
+
+    def _fade(self, a):
+        a -= 0.07
+        if a <= 0.05:
+            self.withdraw()
+            return
+        try:
+            self.attributes("-alpha", a)
+        except tk.TclError:
+            pass
+        self._timers.append(self.after(60, lambda: self._fade(a)))
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
         _hires_timer()
         self.title("MSFS Replay")
-        self.geometry("420x790")
         self.resizable(False, False)
         self.configure(bg=BG)
         self.r = Replay()
+        self.overlay = LandingOverlay(self)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.files = []
         self.speed_labels = {}
 
@@ -606,10 +916,11 @@ class App(tk.Tk):
         # ----- kafelki: wysokość i prędkość -----
         tiles = tk.Frame(box, bg=BG)
         tiles.pack(fill="x", pady=(0, 16))
-        tiles.columnconfigure(0, weight=1, uniform="t")
-        tiles.columnconfigure(1, weight=1, uniform="t")
-        self.alt_val = self._tile(tiles, 0, "WYSOKOŚĆ", "ft")
-        self.spd_val = self._tile(tiles, 1, "PRĘDKOŚĆ", "kt")
+        for c in range(3):
+            tiles.columnconfigure(c, weight=1, uniform="t")
+        self.alt_val, _ = self._tile(tiles, 0, "WYSOKOŚĆ", "ft")
+        self.spd_val, _ = self._tile(tiles, 1, "PRĘDKOŚĆ", "kt")
+        self.ldg_val, self.ldg_sub = self._tile(tiles, 2, "LĄDOWANIE", "fpm")
 
         # ----- przyciski -----
         row = tk.Frame(box, bg=BG)
@@ -643,11 +954,14 @@ class App(tk.Tk):
             self.speed_labels[val] = lb
         self.set_speed(1.0)
 
-        # ----- auto -----
+        # ----- opcje -----
         self.auto = tk.BooleanVar(value=True)
-        tk.Checkbutton(box, text="Auto: nagrywaj od startu do lądowania", variable=self.auto,
-                       bg=BG, fg=SOFT, activebackground=BG, activeforeground=TEXT,
-                       selectcolor=CARD, font=(FONT, 9), bd=0, highlightthickness=0).pack(pady=(0, 12))
+        self.show_overlay = tk.BooleanVar(value=True)
+        for text, var, pady in (("Auto: nagrywaj od startu do lądowania", self.auto, (0, 0)),
+                                ("Pokaż lądowanie na środku ekranu", self.show_overlay, (0, 10))):
+            tk.Checkbutton(box, text=text, variable=var, bg=BG, fg=SOFT, activebackground=BG,
+                           activeforeground=TEXT, selectcolor=CARD, font=(FONT, 9), bd=0,
+                           highlightthickness=0).pack(pady=pady)
 
         # ----- lista lotów -----
         tk.Label(box, text="ZAPISANE LOTY", bg=BG, fg=MUTED, font=(FONT, 8, "bold"),
@@ -673,25 +987,32 @@ class App(tk.Tk):
 
         bot = tk.Frame(box, bg=BG)
         bot.pack()
-        for text, cmd in (("Zapisz jako…", self.on_save), ("Wczytaj…", self.on_load)):
+        for text, cmd in (("Zapisz jako…", self.on_save), ("Wczytaj…", self.on_load),
+                           ("Test ekranu", self.on_test_overlay)):
             tk.Button(bot, text=text, command=cmd, relief="flat", bd=0, bg=BTN, fg=TEXT,
                       activebackground=BTN_BORDER, activeforeground=TEXT, cursor="hand2",
-                      font=(FONT, 9), padx=14, pady=6).pack(side="left", padx=4)
+                      font=(FONT, 9), padx=12, pady=6).pack(side="left", padx=3)
 
         self.refresh_list()
         self.after(500, lambda: self.try_connect(silent=True))
         self.tick()
+        self.update_idletasks()
+        h = min(self.winfo_reqheight(), self.winfo_screenheight() - 90)
+        self.geometry(f"420x{h}")
 
     def _tile(self, parent, col, title, unit):
         f = card(parent)
-        f.grid(row=0, column=col, sticky="nsew", padx=(0, 5) if col == 0 else (5, 0))
-        tk.Label(f, text=title, bg=CARD, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", padx=14, pady=(10, 0))
+        pad = {0: (0, 4), 1: (4, 4), 2: (4, 0)}[col]
+        f.grid(row=0, column=col, sticky="nsew", padx=pad)
+        tk.Label(f, text=title, bg=CARD, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", padx=12, pady=(10, 0))
         line = tk.Frame(f, bg=CARD)
-        line.pack(anchor="w", padx=14, pady=(0, 10))
-        val = tk.Label(line, text="—", bg=CARD, fg=TEXT, font=(MONO, 20))
+        line.pack(anchor="w", padx=12)
+        val = tk.Label(line, text="—", bg=CARD, fg=TEXT, font=(MONO, 18))
         val.pack(side="left")
-        tk.Label(line, text=" " + unit, bg=CARD, fg=MUTED, font=(FONT, 10)).pack(side="left", pady=(7, 0))
-        return val
+        tk.Label(line, text=" " + unit, bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left", pady=(6, 0))
+        sub = tk.Label(f, text=" ", bg=CARD, fg=MUTED, font=(FONT, 9, "bold"))
+        sub.pack(anchor="w", padx=12, pady=(0, 8))
+        return val, sub
 
     # ---------- lista lotów ----------
     def refresh_list(self):
@@ -793,13 +1114,34 @@ class App(tk.Tk):
             self.r.stop()
             self.r.load(p)
 
+    def on_test_overlay(self):
+        self.overlay.show({"fpm": 81, "fpm_f": 81.37, "source": "test", "g": 0.97,
+                           "nose": -2.07, "float": 11.53, "flare": 3})
+
+    def on_close(self):
+        self.r.closing = True
+        try:
+            self.r.stop()
+        finally:
+            self.destroy()
+
     # ---------- odświeżanie ----------
     def tick(self):
         r = self.r
+        ev = r.td_event
+        if ev:
+            r.td_event = None
+            if self.show_overlay.get():
+                self.overlay.show(ev)
         if r.landed_event:
             r.landed_event = False
             self.refresh_list()
-            if messagebox.askyesno("Lądowanie", f"Lot zapisany ({fmt(r.duration())}).\nOdtworzyć powtórkę?"):
+            msg = f"Lot zapisany ({fmt(r.duration())})."
+            if r.landing:
+                gname, _ = landing_grade(r.landing["fpm"])
+                approx = "≈" if r.landing["source"] == "est" else ""
+                msg += f"\nLądowanie: {approx}{r.landing['fpm']} fpm, {gname}."
+            if messagebox.askyesno("Lądowanie", msg + "\nOdtworzyć powtórkę?"):
                 r.start_play()
 
         if r.sm:
@@ -834,6 +1176,17 @@ class App(tk.Tk):
         else:
             self.alt_val.config(text="—")
             self.spd_val.config(text="—")
+
+        ld = r.landing
+        if ld and r.state not in ("armed", "recording"):
+            gname, ckey = landing_grade(ld["fpm"])
+            col = GRADE_COLORS[ckey]
+            approx = "\u2248" if ld["source"] == "est" else ""
+            self.ldg_val.config(text=f"{approx}{ld['fpm']}", fg=col)
+            self.ldg_sub.config(text=gname, fg=col)
+        else:
+            self.ldg_val.config(text="—", fg=TEXT)
+            self.ldg_sub.config(text=" ")
 
         self.b_play.set_text("\u275A\u275A" if r.state == "playing" else "\u25B6")
         self.b_rec.set_text("\u25A0" if r.state in ("armed", "recording") else "\u25CF")
