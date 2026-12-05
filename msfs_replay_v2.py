@@ -35,6 +35,7 @@ POS_VARS = [
     "PLANE_BANK_DEGREES",
     "PLANE_HEADING_DEGREES_TRUE",
 ]
+RESTORE_VARS = ["VELOCITY_BODY_X", "VELOCITY_BODY_Y", "VELOCITY_BODY_Z"]
 SMOOTH_EXTRA = ["AILERON_POSITION", "ELEVATOR_POSITION", "RUDDER_POSITION"]
 STEP_EXTRA = ["GEAR_HANDLE_POSITION", "FLAPS_HANDLE_PERCENT"]
 TEL_VARS = ["AIRSPEED_INDICATED"]  # tylko do wyświetlania
@@ -43,9 +44,8 @@ POS_READ_ORDER = ["PLANE_LATITUDE", "PLANE_LONGITUDE", "PLANE_ALTITUDE",
                   "PLANE_HEADING_DEGREES_TRUE", "PLANE_PITCH_DEGREES", "PLANE_BANK_DEGREES"]
 # Odczyt jednej zmiennej z biblioteki SimConnect trwa ok. 15-20 ms, więc w każdej
 # próbce czytamy tylko pozę (6 zmiennych), a resztę po jednej na próbkę, na zmianę.
-SLOW_CYCLE = ["AILERON_POSITION", "ELEVATOR_POSITION", "RUDDER_POSITION",
-              "GROUND_VELOCITY", "GEAR_HANDLE_POSITION", "FLAPS_HANDLE_PERCENT",
-              "AIRSPEED_INDICATED"]
+SLOW_CYCLE = ["GROUND_VELOCITY", "GEAR_HANDLE_POSITION", "FLAPS_HANDLE_PERCENT", "AIRSPEED_INDICATED"]
+EXTRA_PAIRS = [["AILERON_POSITION", "ELEVATOR_POSITION"], ["RUDDER_POSITION", "VERTICAL_SPEED"]]
 FREEZE_EVENTS = [
     "FREEZE_LATITUDE_LONGITUDE_SET",
     "FREEZE_ALTITUDE_SET",
@@ -205,7 +205,7 @@ OVERLAY_TEXT = {
                    "est": "szacunek z wysokości (błąd ok. 50 fpm)", "test": "podgląd"}},
 }
 VERDICT_LIMITS = [100, 150, 200, 250, 300, 450, 650]  # fpm: do 100 = pierwszy napis itd.
-VERDICT_COLORS = ["#ffff00", "#ffff00", "#ffff00", "#ffffff", "#ffffff", "#ffa500", "#ff7a30", "#ff4040"]
+VERDICT_COLORS = ["#ffff00", "#3ddc5a", "#ffff00", "#ffffff", "#ffffff", "#ffa500", "#ff7a30", "#ff4040"]
 FLARE_LIMITS = [0.15, 0.40, 0.65, 0.85]               # o ile zmniejszyło się opadanie przed dotknięciem
 
 
@@ -458,6 +458,9 @@ class Replay:
         self.vs_mult = None            # mnożnik jednostek VERTICAL_SPEED -> fpm (rozpoznawany z danych)
         self.avail = {}                # które zmienne lądowania udostępnia biblioteka
         self._td_seq = 0
+        self._rec_gen = 0
+        self._emit_lock = threading.Lock()
+        self._last_emit_t = 0.0
         self.landing_log = self._read_log()
 
     # ---------- połączenie ----------
@@ -492,8 +495,13 @@ class Replay:
     def _emit_landing(self, res, raw=None, debug=None):
         """Zapisz dotknięcie do historii i zgłoś je oknu (nakładka na ekranie).
         raw = próbki z ostatnich sekund, zapisywane do pliku, żeby dało się sprawdzić dokładność."""
-        self._td_seq += 1
-        res["id"] = self._td_seq
+        with self._emit_lock:
+            if time.perf_counter() - self._last_emit_t < 1.0:
+                dbg("emit pominiety (duplikat w ciagu 1 s)")
+                return
+            self._last_emit_t = time.perf_counter()
+            self._td_seq += 1
+            res["id"] = self._td_seq
         dbg(f"emit id={self._td_seq} fpm={res.get('fpm')} zrodlo={res.get('source')}")
         self.landing = res
         self.td_event = dict(res)
@@ -539,10 +547,11 @@ class Replay:
         self.auto = auto
         self.state = "armed" if auto else "recording"
         self.landed_event = False
-        self.thread = threading.Thread(target=self._record_loop, daemon=True)
+        self._rec_gen += 1
+        self.thread = threading.Thread(target=self._record_loop, args=(self._rec_gen,), daemon=True)
         self.thread.start()
 
-    def _record_loop(self):
+    def _record_loop(self, gen=0):
         t0 = None
         airborne_since = None
         slow_since = None
@@ -553,8 +562,7 @@ class Replay:
         air_t = None
         last_emit = 0.0
         last_t = None
-        last_vs = None
-        while self.state in ("armed", "recording"):
+        while self.state in ("armed", "recording") and gen == self._rec_gen:
             if self.state == "armed":
                 on_ground = self.get("SIM_ON_GROUND")
                 self.tel = (self.get("PLANE_ALTITUDE"), self.get("AIRSPEED_INDICATED"))
@@ -583,14 +591,13 @@ class Replay:
             og_val = self.get("SIM_ON_GROUND")
             if og_val is not None:
                 v["SIM_ON_GROUND"] = og_val
-            if cycle % 2 == 0 or (last_vs is not None and last_vs < -100):
-                vs_val = self.get(VS_VAR)
-                if vs_val is not None:
-                    v[VS_VAR] = vs_val
-                    last_vs = vs_val
-                name = None
+            # dwie "dodatkowe" zmienne na próbkę: stery (lotki, wysokość, ster kierunku) i prędkość pionowa po kolei,
+            # co 9. próbka zamiast nich - jedna z rzadkich (podwozie, klapy, prędkość)
+            if cycle % 9 == 0:
+                extra = [SLOW_CYCLE[(cycle // 9) % len(SLOW_CYCLE)]]
             else:
-                name = SLOW_CYCLE[(cycle // 2) % len(SLOW_CYCLE)]
+                extra = EXTRA_PAIRS[cycle % len(EXTRA_PAIRS)]
+            for name in extra:
                 val = self.get(name)
                 if val is not None:
                     v[name] = val
@@ -729,7 +736,8 @@ class Replay:
         if len(self.frames) < 2:
             return None
         os.makedirs(SAVE_DIR, exist_ok=True)
-        self.landing = analyze_landing(self.frames)
+        if not self.landing:
+            self.landing = analyze_landing(self.frames, "last", self.vs_mult)
         name = datetime.now().strftime("lot_%Y-%m-%d_%H-%M-%S") + f"_{int(self.duration())}s.json"
         path = os.path.join(SAVE_DIR, name)
         self.save(path)
@@ -752,7 +760,15 @@ class Replay:
             return
         self.stop()
         self._sent = {}
-        self.snapshot = self.read_frame_vars()  # gdzie stoi samolot teraz
+        snap = {}
+        for _ in range(4):                       # powtarzamy, gdyby któryś odczyt się nie udał
+            for n in POS_VARS + RESTORE_VARS:
+                if snap.get(n) is None:
+                    snap[n] = self.get(n)
+            if all(snap.get(n) is not None for n in POS_VARS):
+                break
+        self.snapshot = snap                      # gdzie stoi samolot teraz - tu wróci po powtórce
+        dbg("powtorka: pozycja startowa zapamietana " + ("OK" if all(snap.get(n) is not None for n in POS_VARS) else "NIEKOMPLETNA"))
         self.pos = 0.0
         self.state = "playing"
         self.thread = threading.Thread(target=self._play_loop, daemon=True)
@@ -896,13 +912,23 @@ class Replay:
         self._finish()
 
     def _finish(self):
-        """Po powtórce: przywróć samolot tam, gdzie stał, i odmroź fizykę."""
-        if self.snapshot:
-            for n in POS_VARS:
-                if self.snapshot.get(n) is not None:
-                    self._set(n, self.snapshot[n])
-            time.sleep(0.2)
+        """Po powtórce: przywróć samolot dokładnie tam, gdzie stał przed jej startem, i odmroź fizykę."""
+        snap = self.snapshot
+        if snap:
+            # jedno ustawienie bywa gubione, więc powtarzamy je przez chwilę, gdy fizyka jest jeszcze zamrożona
+            for _ in range(15):
+                for n in POS_VARS:
+                    if snap.get(n) is not None:
+                        self._set(n, snap[n])
+                time.sleep(0.04)
         self._freeze(False)
+        if snap:
+            for _ in range(8):                    # i oddajemy prędkości, żeby samolot nie ruszył z miejsca
+                for n in RESTORE_VARS:
+                    if snap.get(n) is not None:
+                        self._set(n, snap[n])
+                time.sleep(0.04)
+            dbg("powtorka: samolot przywrocony na pozycje startowa")
         self.state = "idle"
 
     def stop(self):
