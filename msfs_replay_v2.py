@@ -368,15 +368,42 @@ def analyze_landing(frames, which="first", vs_mult=None):
             if lin_fpm is not None and lin_fpm > 0 and not (0.4 * lin_fpm <= vs_fpm <= 2.5 * lin_fpm):
                 vs_fpm = None                              # sprzeczne z wysokością: odrzuć
 
+    # Odczyt "VERTICAL_SPEED" to wskaźnik pionowej prędkości (opóźniony, wygładzony), więc przy zmianie opadania
+    # (wyrównanie, odbicie) potrafi mylić się nawet dwukrotnie. Prawdziwą prędkość daje zmiana wysokości tuż przed
+    # dotknięciem: bierzemy średnią z (A) nachylenia ostatnich ~0,5 s w powietrzu i (B) zejścia z ostatniej
+    # próbki w powietrzu do pierwszej próbki na ziemi.
+    air_pts = [(f["t"], f["v"]["PLANE_ALTITUDE"]) for f in frames
+               if f["v"].get("PLANE_ALTITUDE") is not None and f["v"].get("SIM_ON_GROUND") is not None
+               and not f["v"]["SIM_ON_GROUND"] and f["t"] < t_on]
+    air_pts = [(t, a) for t, a in air_pts if t >= t_on - 0.55]
+    gnd = next((f["v"]["PLANE_ALTITUDE"] for f in frames
+                if f["t"] >= t_on and f["v"].get("PLANE_ALTITUDE") is not None), None)
+    rate_a = rate_b = None
+    if len(air_pts) >= 2 and air_pts[-1][0] - air_pts[0][0] >= 0.15:
+        (ta1, aa1), (ta2, aa2) = air_pts[0], air_pts[-1]
+        rate_a = -(aa2 - aa1) / (ta2 - ta1) * 60.0
+    if air_pts and gnd is not None and t_on - air_pts[-1][0] > 0.01:
+        rate_b = (air_pts[-1][1] - gnd) / (t_on - air_pts[-1][0]) * 60.0
+    if air_pts and gnd is not None and abs(air_pts[-1][1] - gnd) > 250.0 and sim_fpm is None:
+        return None                      # skok wysokości (np. przestawienie samolotu po powtórce), to nie lądowanie
+    alt_rates = [r for r in (rate_a, rate_b) if r is not None and r > 0.0]
+    alt_fpm = sum(alt_rates) / len(alt_rates) if alt_rates else None
+    cand_info = {"vs": vs_fpm, "lin": rate_a, "last_step": rate_b, "quad": est_fpm}
+    cand_info = {k: (round(x, 1) if x is not None else None) for k, x in cand_info.items()}
+
     if sim_fpm is not None:
         value, source = sim_fpm, "sim"
+    elif alt_fpm is not None:
+        value, source = alt_fpm, "est"
     elif vs_fpm is not None:
         value, source = vs_fpm, "vs"
     elif est_fpm is not None:
         value, source = est_fpm, "est"
     else:
         return None
-    res = {"fpm": round(value), "fpm_f": round(value, 2), "source": source, "t": touch}
+    if source != "sim" and value < 5.0:
+        return None                      # praktycznie zerowe opadanie to drgania podwozia, nie lądowanie
+    res = {"fpm": round(value), "fpm_f": round(value, 2), "source": source, "t": touch, "cand": cand_info}
     gs = [f["v"]["G_FORCE"] for f in frames
           if f["v"].get("G_FORCE") is not None and t_on - 0.1 <= f["t"] <= hi]
     if gs:
@@ -459,6 +486,7 @@ class Replay:
         self.avail = {}                # które zmienne lądowania udostępnia biblioteka
         self._td_seq = 0
         self._rec_gen = 0
+        self._quiet_until = 0.0        # tuż po powtórce (przestawienie samolotu) nie wykrywamy lądowań
         self._emit_lock = threading.Lock()
         self._last_emit_t = 0.0
         self.landing_log = self._read_log()
@@ -668,7 +696,7 @@ class Replay:
         g_samples = []
         n = 0
         while not self.closing:
-            if self.state != "idle" or not self.sm:
+            if self.state != "idle" or not self.sm or time.perf_counter() < self._quiet_until:
                 buf, air_since, airborne, post_t = [], None, False, None
                 ground_ref, rise_max, g_samples = None, 0.0, []
                 time.sleep(0.2)
@@ -929,6 +957,7 @@ class Replay:
                         self._set(n, snap[n])
                 time.sleep(0.04)
             dbg("powtorka: samolot przywrocony na pozycje startowa")
+        self._quiet_until = time.perf_counter() + 4.0
         self.state = "idle"
 
     def stop(self):
