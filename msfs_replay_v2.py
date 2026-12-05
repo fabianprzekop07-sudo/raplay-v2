@@ -456,8 +456,6 @@ class Replay:
         self._mon = None
         self.closing = False
         self.vs_mult = None            # mnożnik jednostek VERTICAL_SPEED -> fpm (rozpoznawany z danych)
-        self.parallel = True           # równoległe czytanie z MSFS (więcej próbek na sekundę)
-        self._pool = None
         self.avail = {}                # które zmienne lądowania udostępnia biblioteka
         self._td_seq = 0
         self.landing_log = self._read_log()
@@ -520,15 +518,6 @@ class Replay:
         except Exception:
             pass
 
-    def _read_group(self, names):
-        out = {}
-        for n in names:
-            try:
-                out[n] = self.aq.get(n)
-            except Exception:
-                out[n] = None
-        return out
-
     def get(self, name):
         try:
             with self.sim_lock:
@@ -564,7 +553,7 @@ class Replay:
         air_t = None
         last_emit = 0.0
         last_t = None
-        par_n = par_bad = 0
+        last_vs = None
         while self.state in ("armed", "recording"):
             if self.state == "armed":
                 on_ground = self.get("SIM_ON_GROUND")
@@ -578,53 +567,37 @@ class Replay:
                 time.sleep(1 / RATE_HZ)
                 continue
 
-            # Odczyty z MSFS trwają ok. 15-20 ms każdy, a kolejne czekają na siebie. Dlatego czytamy
-            # równolegle w 3 wątkach (pozycja / orientacja / reszta) - to ok. 3x więcej próbek na sekundę,
-            # czyli gładsza powtórka. Gdyby równoległe czytanie zawodziło, wracamy do czytania po kolei.
-            name = SLOW_CYCLE[cycle % len(SLOW_CYCLE)]
+            # Odczyt jednej zmiennej trwa kilkanaście ms (biblioteka nie znosi czytania równolegle - próba
+            # zepsuła połączenie), więc czytamy po kolei i oszczędnie: pozycja (6) + znacznik "na ziemi" w każdej
+            # próbce, a prędkość pionową i jedną "wolną" zmienną na zmianę (pionową zawsze, gdy samolot opada).
             cycle += 1
             t_loop = time.perf_counter()
             v = {}
-            if self.parallel:
-                groups = [POS_READ_ORDER[:3], POS_READ_ORDER[3:6], ["SIM_ON_GROUND", VS_VAR, name]]
-                try:
-                    if self._pool is None:
-                        from concurrent.futures import ThreadPoolExecutor
-                        self._pool = ThreadPoolExecutor(max_workers=3)
-                    for part in self._pool.map(self._read_group, groups):
-                        v.update(part)
-                except Exception:
-                    import traceback
-                    dbg("BLAD rownoleglego czytania: " + traceback.format_exc())
-                    self.parallel = False
-                t_end = time.perf_counter()
-                tp = ta = (t_loop + t_end) / 2.0          # wszystkie odczyty mieszczą się w tym oknie - bierzemy środek
-                par_n += 1
-                if v.get("PLANE_LATITUDE") is None:
-                    par_bad += 1
-                if par_n == 25 and par_bad > 6:
-                    dbg(f"rownolegle czytanie dalo {par_bad}/25 pustych prob - wracam do trybu po kolei")
-                    self.parallel = False
+            tp = ta = t_loop
+            for n in POS_READ_ORDER:
+                v[n] = self.get(n)
+                if n == "PLANE_LONGITUDE":
+                    tp = time.perf_counter()
+                elif n == "PLANE_PITCH_DEGREES":
+                    ta = time.perf_counter()
+            og_val = self.get("SIM_ON_GROUND")
+            if og_val is not None:
+                v["SIM_ON_GROUND"] = og_val
+            if cycle % 2 == 0 or (last_vs is not None and last_vs < -100):
+                vs_val = self.get(VS_VAR)
+                if vs_val is not None:
+                    v[VS_VAR] = vs_val
+                    last_vs = vs_val
+                name = None
             else:
-                tp = ta = t_loop
-                for n in POS_READ_ORDER:
-                    v[n] = self.get(n)
-                    if n == "PLANE_LONGITUDE":
-                        tp = time.perf_counter()
-                    elif n == "PLANE_PITCH_DEGREES":
-                        ta = time.perf_counter()
-                v[VS_VAR] = self.get(VS_VAR)
-                v["SIM_ON_GROUND"] = self.get("SIM_ON_GROUND")
-                v[name] = self.get(name)
-            if v.get("SIM_ON_GROUND") is None:
-                v.pop("SIM_ON_GROUND", None)
-            if v.get(name) is not None:
-                slow[name] = v[name]
+                name = SLOW_CYCLE[(cycle // 2) % len(SLOW_CYCLE)]
+                val = self.get(name)
+                if val is not None:
+                    v[name] = val
+                    slow[name] = val
             og_now = v.get("SIM_ON_GROUND")
             if og_now is not None:
                 slow["SIM_ON_GROUND"] = og_now
-            if par_n and par_n % 100 == 0:
-                dbg(f"nagrywanie: {self.rec_hz:.1f} probek/s, rownolegle={self.parallel}")
             touch_now = False
             tn = time.perf_counter()
             if og_now is not None and not og_now:
