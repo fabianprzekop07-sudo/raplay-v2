@@ -23,7 +23,7 @@ from SimConnect import AircraftEvents, AircraftRequests, SimConnect
 
 RATE_HZ = 30      # tempo pętli czekania na start
 DENOISE_PASSES = 1  # ile razy wygładzić szum odczytu (pozycja pozioma i orientacja); 0 = wyłączone
-PLAY_HZ = 60      # ile razy na sekundę ustawiamy samolot podczas powtórki
+PLAY_HZ = 120     # ile razy na sekundę ustawiamy samolot podczas powtórki
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "MSFS Replay")
 LOG_PATH = os.path.join(SAVE_DIR, "landings.json")   # historia lądowań (ostatnie 100)
 
@@ -73,6 +73,27 @@ def hermite(ts, ys, t, clamp=None):
 # Kąty z SimConnect (PLANE_*_DEGREES) są w RADIANACH. Pochylenie: dodatnie = nos w dół,
 # przechył: dodatni = w lewo. Interpolujemy je kwaternionami, bo to zawsze najkrótszy
 # obrót i działa przy beczkach, pętlach i przejściu kursu przez północ.
+def _resample_angle(ts, vals, targets):
+    """Wartości kąta (radiany) z własnych chwil odczytu sprowadź do chwil docelowych (interpolacja liniowa z rozwinięciem kąta)."""
+    if not vals:
+        return []
+    un = [vals[0]]
+    for x in vals[1:]:
+        d = (x - un[-1] + math.pi) % (2 * math.pi) - math.pi
+        un.append(un[-1] + d)
+    out = []
+    for t in targets:
+        i = bisect.bisect_right(ts, t)
+        if i <= 0:
+            out.append(un[0])
+        elif i >= len(ts):
+            out.append(un[-1])
+        else:
+            k = (t - ts[i - 1]) / ((ts[i] - ts[i - 1]) or 1e-6)
+            out.append(un[i - 1] + (un[i] - un[i - 1]) * k)
+    return out
+
+
 def euler_to_quat(psi, theta, phi):
     pitch, roll = -theta, -phi
     cy, sy = math.cos(psi / 2), math.sin(psi / 2)
@@ -183,7 +204,7 @@ def landing_grade(fpm):
 FLOAT_FT = 10.0   # "unoszenie": czas spędzony niżej niż tyle stóp nad miejscem dotknięcia
 OVERLAY_LANG = "en"   # język okienka w stylu X-Plane 12: "en" (jak w grze) albo "pl"
 MODERN_LANG = "pl"    # język okienka w stylu nowoczesnym
-VERSION = "13"
+VERSION = "14"
 BLINK_ENABLED = True  # napis oceny (BUTTER! itd.) miga jak w X-Plane 12
 BLINK_MS = 450        # co ile ms napis oceny gaśnie / zapala się
 OVERLAY_SCALE = 1.0   # wielkość napisu na ekranie (np. 1.4 = większy)
@@ -620,12 +641,15 @@ class Replay:
             t_loop = time.perf_counter()
             v = {}
             tp = ta = t_loop
+            tvars = []
             for n in POS_READ_ORDER:
                 v[n] = self.get(n)
+                t_read = time.perf_counter()
+                tvars.append(t_read)           # każda zmienna pochodzi z innej klatki symulatora: zapisujemy jej własny czas
                 if n == "PLANE_LONGITUDE":
-                    tp = time.perf_counter()
+                    tp = t_read
                 elif n == "PLANE_PITCH_DEGREES":
-                    ta = time.perf_counter()
+                    ta = t_read
             og_val = self.get("SIM_ON_GROUND")
             if og_val is not None:
                 v["SIM_ON_GROUND"] = og_val
@@ -671,7 +695,8 @@ class Replay:
             now = time.perf_counter()
             if v.get("PLANE_LATITUDE") is not None:
                 t0 = t0 if t0 is not None else t_loop
-                self.frames.append({"t": tp - t0, "ta": ta - t0, "v": v})
+                self.frames.append({"t": tp - t0, "ta": ta - t0, "v": v,
+                                    "tv": [round(x - t0, 4) for x in tvars]})
                 if touch_now:
                     self._calibrate(self.frames)
                     res = analyze_landing(self.frames, "last", self.vs_mult)
@@ -899,8 +924,20 @@ class Replay:
         lat = [f["v"]["PLANE_LATITUDE"] for f in fr]
         lon = [f["v"]["PLANE_LONGITUDE"] for f in fr]
         alt = [f["v"]["PLANE_ALTITUDE"] for f in fr]
-        qs = [euler_to_quat(f["v"]["PLANE_HEADING_DEGREES_TRUE"], f["v"]["PLANE_PITCH_DEGREES"],
-                            f["v"]["PLANE_BANK_DEGREES"]) for f in fr]
+        hdg = [f["v"]["PLANE_HEADING_DEGREES_TRUE"] for f in fr]
+        pit = [f["v"]["PLANE_PITCH_DEGREES"] for f in fr]
+        bnk = [f["v"]["PLANE_BANK_DEGREES"] for f in fr]
+        if fr and all(len(f.get("tv") or ()) == 6 for f in fr):
+            # nowe nagrania: każda zmienna ma własny czas odczytu - korzystamy z niego
+            tv = [f["tv"] for f in fr]
+            t_lat, t_lon, t_alt = [x[0] for x in tv], [x[1] for x in tv], [x[2] for x in tv]
+            t_hdg, t_pit, t_bnk = [x[3] for x in tv], [x[4] for x in tv], [x[5] for x in tv]
+            tsa = t_pit
+            hdg = _resample_angle(t_hdg, hdg, tsa)    # kąty sprowadzamy do wspólnych chwil (czasu odczytu pochylenia)
+            bnk = _resample_angle(t_bnk, bnk, tsa)
+        else:
+            t_lat = t_lon = t_alt = ts
+        qs = [euler_to_quat(hdg[i], pit[i], bnk[i]) for i in range(len(fr))]
         for i in range(1, len(qs)):
             qs[i] = _same_side(qs[i - 1], qs[i])
         for _ in range(DENOISE_PASSES if len(fr) >= 3 else 0):
@@ -910,7 +947,7 @@ class Replay:
                 lon2[i] = (lon[i - 1] + 2 * lon[i] + lon[i + 1]) / 4
                 q2[i] = slerp(slerp(qs[i - 1], qs[i + 1], 0.5), qs[i], 0.5)
             lat, lon, qs = lat2, lon2, q2   # wysokość zostaje bez zmian (ochrona przed ziemią)
-        self._pre = (ts, tsa, lat, lon, alt, qs)
+        self._pre = (t_lat, t_lon, t_alt, tsa, lat, lon, alt, qs)
         self._pre_src = (id(self.frames), len(self.frames))
 
     @staticmethod
@@ -924,16 +961,18 @@ class Replay:
     def _apply(self, t):
         if self._pre_src != (id(self.frames), len(self.frames)):
             self._prepare()
-        ts, tsa, lat, lon, alt, qs = self._pre
-        if len(ts) < 2:
+        t_lat, t_lon, t_alt, tsa, lat, lon, alt, qs = self._pre
+        if len(t_lat) < 2:
             return
 
-        # pozycja: gładka krzywa; wysokość z ograniczeniem przestrzelenia (nie schodzi pod ziemię)
-        idx, _ = self._bracket(ts, t)
-        t4 = [ts[j] for j in idx]
-        self._set("PLANE_LATITUDE", hermite(t4, [lat[j] for j in idx], t))
-        self._set("PLANE_LONGITUDE", hermite(t4, [lon[j] for j in idx], t))
-        alt_now = hermite(t4, [alt[j] for j in idx], t, clamp=0.15)
+        # pozycja: gładka krzywa osobno dla każdej zmiennej (własne czasy odczytu);
+        # wysokość z ograniczeniem przestrzelenia (nie schodzi pod ziemię)
+        idx, _ = self._bracket(t_lat, t)
+        self._set("PLANE_LATITUDE", hermite([t_lat[j] for j in idx], [lat[j] for j in idx], t))
+        idx, _ = self._bracket(t_lon, t)
+        self._set("PLANE_LONGITUDE", hermite([t_lon[j] for j in idx], [lon[j] for j in idx], t))
+        idx, _ = self._bracket(t_alt, t)
+        alt_now = hermite([t_alt[j] for j in idx], [alt[j] for j in idx], t, clamp=0.15)
         self._set("PLANE_ALTITUDE", alt_now)
 
         # orientacja: kwaterniony + squad (najkrótszy obrót i płynna prędkość obrotu)
@@ -984,6 +1023,7 @@ class Replay:
                 time.sleep(delay - 0.0015)
             while time.perf_counter() < next_t:
                 pass
+        dbg(f"powtorka: zakonczona, ok. {self.play_hz:.0f} aktualizacji/s (cel {PLAY_HZ})")
         self._finish()
 
     def _finish(self):
