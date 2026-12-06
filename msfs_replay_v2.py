@@ -73,6 +73,17 @@ def hermite(ts, ys, t, clamp=None):
 # Kąty z SimConnect (PLANE_*_DEGREES) są w RADIANACH. Pochylenie: dodatnie = nos w dół,
 # przechył: dodatni = w lewo. Interpolujemy je kwaternionami, bo to zawsze najkrótszy
 # obrót i działa przy beczkach, pętlach i przejściu kursu przez północ.
+def _fit_line(ts):
+    """Dopasuj prostą do czasów kolejnych odczytów (równe odstępy), co usuwa losowe opóźnienia wątku odczytu."""
+    n = len(ts)
+    mk, mt = (n - 1) / 2.0, sum(ts) / n
+    den = sum((k - mk) ** 2 for k in range(n)) or 1.0
+    b = sum((k - mk) * (t - mt) for k, t in enumerate(ts)) / den
+    if b <= 0:
+        return list(ts)
+    return [mt + b * (k - mk) for k in range(n)]
+
+
 def _resample_angle(ts, vals, targets):
     """Wartości kąta (radiany) z własnych chwil odczytu sprowadź do chwil docelowych (interpolacja liniowa z rozwinięciem kąta)."""
     if not vals:
@@ -204,7 +215,7 @@ def landing_grade(fpm):
 FLOAT_FT = 10.0   # "unoszenie": czas spędzony niżej niż tyle stóp nad miejscem dotknięcia
 OVERLAY_LANG = "en"   # język okienka w stylu X-Plane 12: "en" (jak w grze) albo "pl"
 MODERN_LANG = "pl"    # język okienka w stylu nowoczesnym
-VERSION = "14"
+VERSION = "15"
 BLINK_ENABLED = True  # napis oceny (BUTTER! itd.) miga jak w X-Plane 12
 BLINK_MS = 450        # co ile ms napis oceny gaśnie / zapala się
 OVERLAY_SCALE = 1.0   # wielkość napisu na ekranie (np. 1.4 = większy)
@@ -929,7 +940,7 @@ class Replay:
         bnk = [f["v"]["PLANE_BANK_DEGREES"] for f in fr]
         if fr and all(len(f.get("tv") or ()) == 6 for f in fr):
             # nowe nagrania: każda zmienna ma własny czas odczytu - korzystamy z niego
-            tv = [f["tv"] for f in fr]
+            tv = [_fit_line(f["tv"]) for f in fr]     # odczyty następują w równych odstępach (1 klatka symulatora): wygładź szum czasu
             t_lat, t_lon, t_alt = [x[0] for x in tv], [x[1] for x in tv], [x[2] for x in tv]
             t_hdg, t_pit, t_bnk = [x[3] for x in tv], [x[4] for x in tv], [x[5] for x in tv]
             tsa = t_pit
@@ -1166,8 +1177,8 @@ class LandingOverlay(tk.Toplevel):
     Działa nad grą w trybie okno / okno bez ramki; w prawdziwym pełnym ekranie Windows
     może je zasłonić."""
     SHOW_MS = 8000
-    SLATE = "#7a8794"
-    SHADE_ALPHA = 0.62      # przezroczystość całego okna w stylu XP12 (1.0 = pełne)
+    SLATE = "#5c6975"
+    SHADE_ALPHA = 0.72      # przezroczystość całego okna w stylu XP12 (1.0 = pełne)
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -1180,10 +1191,10 @@ class LandingOverlay(tk.Toplevel):
         # --- styl XP12 ---
         self.xp = tk.Frame(self, bg=self.SLATE)
         self.body = tk.Label(self.xp, bg=self.SLATE, fg="#ffffff", justify="center",
-                             font=("Arial", max(8, round(11 * sc))))
+                             font=("Arial", max(9, round(12 * sc)), "bold"))
         self.body.pack(padx=int(26 * sc), pady=(int(12 * sc), 0))
         self.verdict = tk.Label(self.xp, bg=self.SLATE, fg="#ffff00",
-                                font=("Arial", max(8, round(12 * sc)), "bold"))
+                                font=("Arial", max(9, round(14 * sc)), "bold"))
         self.verdict.pack(padx=int(26 * sc), pady=(int(14 * sc), int(12 * sc)))
 
         # --- styl nowoczesny ---
