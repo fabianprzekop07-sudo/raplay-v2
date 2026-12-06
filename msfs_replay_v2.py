@@ -215,7 +215,7 @@ def landing_grade(fpm):
 FLOAT_FT = 10.0   # "unoszenie": czas spędzony niżej niż tyle stóp nad miejscem dotknięcia
 OVERLAY_LANG = "en"   # język okienka w stylu X-Plane 12: "en" (jak w grze) albo "pl"
 MODERN_LANG = "pl"    # język okienka w stylu nowoczesnym
-VERSION = "15"
+VERSION = "16"
 BLINK_ENABLED = True  # napis oceny (BUTTER! itd.) miga jak w X-Plane 12
 BLINK_MS = 450        # co ile ms napis oceny gaśnie / zapala się
 OVERLAY_SCALE = 1.0   # wielkość napisu na ekranie (np. 1.4 = większy)
@@ -415,8 +415,15 @@ def analyze_landing(frames, which="first", vs_mult=None):
                 if f["t"] >= t_on and f["v"].get("PLANE_ALTITUDE") is not None), None)
     rate_a = rate_b = None
     if len(air_pts) >= 2 and air_pts[-1][0] - air_pts[0][0] >= 0.15:
-        (ta1, aa1), (ta2, aa2) = air_pts[0], air_pts[-1]
-        rate_a = -(aa2 - aa1) / (ta2 - ta1) * 60.0
+        n_a = len(air_pts)
+        mt = sum(t for t, _ in air_pts) / n_a
+        ma = sum(a for _, a in air_pts) / n_a
+        den = sum((t - mt) ** 2 for t, _ in air_pts)
+        if n_a >= 3 and den > 0:       # metoda najmniejszych kwadratów: mniej wrażliwa na szum pojedynczej próbki
+            rate_a = -sum((t - mt) * (a - ma) for t, a in air_pts) / den * 60.0
+        else:
+            (ta1, aa1), (ta2, aa2) = air_pts[0], air_pts[-1]
+            rate_a = -(aa2 - aa1) / (ta2 - ta1) * 60.0
     if air_pts and gnd is not None and t_on - air_pts[-1][0] > 0.01:
         rate_b = (air_pts[-1][1] - gnd) / (t_on - air_pts[-1][0]) * 60.0
     if air_pts and gnd is not None and abs(air_pts[-1][1] - gnd) > 250.0 and sim_fpm is None:
