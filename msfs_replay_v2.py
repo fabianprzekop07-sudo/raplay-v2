@@ -215,7 +215,7 @@ def landing_grade(fpm):
 FLOAT_FT = 10.0   # "unoszenie": czas spędzony niżej niż tyle stóp nad miejscem dotknięcia
 OVERLAY_LANG = "en"   # język okienka w stylu X-Plane 12: "en" (jak w grze) albo "pl"
 MODERN_LANG = "pl"    # język okienka w stylu nowoczesnym
-VERSION = "16"
+VERSION = "17"
 BLINK_ENABLED = True  # napis oceny (BUTTER! itd.) miga jak w X-Plane 12
 BLINK_MS = 450        # co ile ms napis oceny gaśnie / zapala się
 OVERLAY_SCALE = 1.0   # wielkość napisu na ekranie (np. 1.4 = większy)
@@ -428,13 +428,10 @@ def analyze_landing(frames, which="first", vs_mult=None):
         rate_b = (air_pts[-1][1] - gnd) / (t_on - air_pts[-1][0]) * 60.0
     if air_pts and gnd is not None and abs(air_pts[-1][1] - gnd) > 250.0 and sim_fpm is None:
         return None                      # skok wysokości (np. przestawienie samolotu po powtórce), to nie lądowanie
-    alt_rates = sorted(r for r in (rate_a, rate_b, est_fpm) if r is not None and r > 1.0)
-    if len(alt_rates) >= 3:
-        alt_fpm = alt_rates[1]                          # mediana: odporna na jeden błędny odczyt
-    elif alt_rates:
-        alt_fpm = sum(alt_rates) / len(alt_rates)
-    else:
-        alt_fpm = None
+    # średnia ważona: nachylenie z metody najmniejszych kwadratów (A) liczy się najbardziej, a parabola (C) i ostatni
+    # krok (B) mniej - parabola przy miękkich lądowaniach zaniża wynik (w porównaniu z NewSky), a krok bywa zerowy
+    parts = [(r, w) for r, w in ((rate_a, 0.6), (rate_b, 0.2), (est_fpm, 0.2)) if r is not None and r > 1.0]
+    alt_fpm = sum(r * w for r, w in parts) / sum(w for _, w in parts) if parts else None
     cand_info = {"vs": vs_fpm, "lin": rate_a, "last_step": rate_b, "quad": est_fpm}
     cand_info = {k: (round(x, 1) if x is not None else None) for k, x in cand_info.items()}
 
