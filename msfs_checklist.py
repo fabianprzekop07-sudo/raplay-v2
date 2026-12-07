@@ -28,7 +28,7 @@ try:
 except Exception:          # brak biblioteki (np. w testach) - aplikacja wystartuje bez symulatora
     AircraftEvents = AircraftRequests = SimConnect = None
 
-VERSION = "5"
+VERSION = "6"
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "MSFS Checklist")
 SETTINGS_PATH = os.path.join(SAVE_DIR, "settings.json")
 POLL_S = 0.35            # co ile sekund odczytujemy stan samolotu
@@ -1073,7 +1073,7 @@ class Copilot:
         self.log = collections.deque(maxlen=300)
         self.log_n = 0
         self.method = "auto"              # auto / event / keys
-        self.min_conf = 0.80
+        self.min_conf = 0.60
         self.ptt = False
         self.mic_name = DEFAULT_MIC
         self.cap = None
@@ -1137,8 +1137,9 @@ class Copilot:
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self.proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NoLogo", "-NonInteractive", "-EncodedCommand", enc],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                creationflags=flags, text=True, encoding="utf-8")
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=flags, text=True, encoding="utf-8", errors="replace")
+            threading.Thread(target=self._err_reader, args=(self.proc,), daemon=True).start()
             if stream:                    # wybrany mikrofon: dźwięk przekazujemy do rozpoznawania przez stdin
                 pin = self.proc.stdin.buffer
 
@@ -1169,6 +1170,15 @@ class Copilot:
                 pass
         self.status, self.status_msg = "off", ""
 
+    def _err_reader(self, proc):
+        try:
+            for line in proc.stderr:
+                line = line.strip()
+                if line:
+                    self.q.put((time.time(), "PS|" + line[:200]))
+        except Exception:
+            pass
+
     def _reader(self, proc):
         try:
             for line in proc.stdout:
@@ -1198,6 +1208,8 @@ class Copilot:
                 self.status_msg = self.ERR_TEXT.get(key, "error: " + key)
                 self.say_log("ERROR: " + self.status_msg)
                 self.stop_keep_error()
+            elif line.startswith("PS|"):
+                self.say_log("PowerShell: " + line[3:])
             elif line.startswith("EOF|"):
                 if self.status in ("starting", "listening"):
                     self.status, self.status_msg = "error", "speech recognition stopped"
@@ -1216,6 +1228,7 @@ class Copilot:
 
     def handle(self, text, conf, ts):
         self.last_heard = f"{text}  ({conf:.2f})"
+        self.say_log(f"recognized '{text}' (confidence {conf:.2f})")
         if ts < self.mute_until:
             self.say_log(f"'{text}' ignored (could be the co-pilot's own voice)")
             return
@@ -1421,8 +1434,8 @@ class CopilotWindow(tk.Toplevel):
         r3 = tk.Frame(st, bg=CARD)
         r3.pack(fill="x", padx=10, pady=(0, 8))
         tk.Label(r3, text="Sensitivity (min. confidence):", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
-        self.v_conf = tk.IntVar(value=self.app.cfg.get("cp_conf", 80))
-        tk.Scale(r3, from_=50, to=95, orient="horizontal", variable=self.v_conf, command=lambda v: self.apply(),
+        self.v_conf = tk.IntVar(value=self.app.cfg.get("cp_conf", 60))
+        tk.Scale(r3, from_=20, to=95, orient="horizontal", variable=self.v_conf, command=lambda v: self.apply(),
                  length=160, bg=CARD, fg=SOFT, troughcolor=BG, highlightthickness=0).pack(side="left", padx=8)
         self.v_cpvoice = tk.BooleanVar(value=self.app.cfg.get("cp_voice", True))
         tk.Checkbutton(r3, text="Co-pilot voice", variable=self.v_cpvoice, command=self.apply, bg=CARD, fg=SOFT,
@@ -1597,9 +1610,14 @@ class App(tk.Tk):
         self.minsize(640, 520)
         ensure_default_files()
         self.cfg = load_settings()
+        if self.cfg.get("ui_ver", 0) < 6:
+            self.cfg["cp_conf"] = 60
         if self.cfg.get("ui_ver", 0) < 4:               # po aktualizacji wróć do angielskiej listy
             self.cfg["file"] = "General_piston_EN.json"
             self.cfg["ui_ver"] = 4
+        if self.cfg.get("ui_ver", 0) < 6:
+            self.cfg["ui_ver"] = 6
+            save_settings(self.cfg)
             save_settings(self.cfg)
         self.speaker = Speaker()
         self.cp_speaker = Speaker()
@@ -1819,7 +1837,7 @@ class App(tk.Tk):
     def apply_copilot_settings(self):
         cp = self.copilot
         cp.method = self.cfg.get("cp_method", "auto")
-        cp.min_conf = self.cfg.get("cp_conf", 80) / 100.0
+        cp.min_conf = self.cfg.get("cp_conf", 60) / 100.0
         cp.ptt = bool(self.cfg.get("cp_ptt", False))
         cp.callouts = bool(self.cfg.get("cp_callouts", False))
         cp.mic_name = self.cfg.get("cp_mic", DEFAULT_MIC)
