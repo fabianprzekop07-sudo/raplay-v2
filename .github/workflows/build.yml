@@ -1,4 +1,4 @@
-name: Build MSFS Replay exe
+name: Build MSFS apps
 
 on:
   push:
@@ -17,10 +17,18 @@ jobs:
       - name: Install dependencies
         run: python -m pip install SimConnect pyinstaller
 
-      - name: Build exe
+      - name: Build MSFS Replay
         run: python -m PyInstaller --onefile --windowed --name "MSFS Replay" --collect-all SimConnect msfs_replay_v2.py
+
+      - name: Build MSFS Checklist
+        run: python -m PyInstaller --onefile --windowed --name "MSFS Checklist" --collect-all SimConnect msfs_checklist.py
 
       - uses: actions/upload-artifact@v4
         with:
           name: MSFS-Replay
           path: dist/MSFS Replay.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MSFS-Checklist
+          path: dist/MSFS Checklist.exe
