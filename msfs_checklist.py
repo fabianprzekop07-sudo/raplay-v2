@@ -28,7 +28,7 @@ try:
 except Exception:          # brak biblioteki (np. w testach) - aplikacja wystartuje bez symulatora
     AircraftEvents = AircraftRequests = SimConnect = None
 
-VERSION = "2"
+VERSION = "3"
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "MSFS Checklist")
 SETTINGS_PATH = os.path.join(SAVE_DIR, "settings.json")
 POLL_S = 0.35            # co ile sekund odczytujemy stan samolotu
@@ -282,7 +282,7 @@ class Runner:
             self._announce_current()
 
     def confirm(self):
-        """Ręczne potwierdzenie bieżącej pozycji (F8)."""
+        """Manual confirmation of the current item."""
         if not self.active() or self.cur >= len(self.status):
             return
         self.status[self.cur] = self.DONE
@@ -733,27 +733,52 @@ DEFAULT_COPILOT = {
          "event": "STROBES_ON", "keys": "ctrl+shift+f10", "reply": "Strobes on"},
         {"id": "strobe_off", "label": "Strobes off", "phrases": ["strobes off", "strobe lights off"],
          "event": "STROBES_OFF", "keys": "ctrl+shift+f11", "reply": "Strobes off"},
-        {"id": "cl_confirm", "label": "Checklist: potwierdź", "phrases": ["checklist confirmed", "checklist check"],
+        {"id": "cl_confirm", "label": "Checklist: confirm", "phrases": ["checklist confirmed", "checklist check"],
          "action": "confirm", "reply": ""},
-        {"id": "cl_repeat", "label": "Checklist: powtórz", "phrases": ["checklist repeat", "say again"],
+        {"id": "cl_repeat", "label": "Checklist: repeat", "phrases": ["checklist repeat", "say again"],
          "action": "repeat", "reply": ""},
-        {"id": "cl_skip", "label": "Checklist: pomiń", "phrases": ["checklist skip"],
+        {"id": "cl_skip", "label": "Checklist: skip", "phrases": ["checklist skip"],
          "action": "skip", "reply": ""},
     ],
 }
 
 COPILOT_VARS = ["AIRSPEED_INDICATED", "GEAR_HANDLE_POSITION", "FLAPS_HANDLE_INDEX"]
 
-# skrypt PowerShell (tylko ASCII); frazy przychodzą w pierwszej linii stdin (base64 UTF-8)
+# skrypt PowerShell (tylko ASCII); frazy i tryb wejscia sa wstawiane w miejsce znacznikow
 REC_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 function Out1($s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
 try {
   Add-Type -AssemblyName System.Speech
+  $stream = '__STREAM__'
+  if ($stream -eq '1') {
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+public class StdinStream : Stream {
+  Stream s = Console.OpenStandardInput();
+  public override bool CanRead { get { return true; } }
+  public override bool CanSeek { get { return false; } }
+  public override bool CanWrite { get { return false; } }
+  public override long Length { get { throw new NotSupportedException(); } }
+  public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+  public override int Read(byte[] b, int o, int c) { return s.Read(b, o, c); }
+  public override void Flush() { }
+  public override long Seek(long o, SeekOrigin r) { throw new NotSupportedException(); }
+  public override void SetLength(long v) { throw new NotSupportedException(); }
+  public override void Write(byte[] b, int o, int c) { throw new NotSupportedException(); }
+}
+"@
+  }
   $ci = New-Object System.Globalization.CultureInfo('en-US')
   try { $e = New-Object System.Speech.Recognition.SpeechRecognitionEngine($ci) } catch { Out1 'ERR|norec'; exit }
-  try { $e.SetInputToDefaultAudioDevice() } catch { Out1 'ERR|nomic'; exit }
-  $line = [Console]::In.ReadLine()
+  try {
+    if ($stream -eq '1') {
+      $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+      $e.SetInputToAudioStream((New-Object StdinStream), $fmt)
+    } else { $e.SetInputToDefaultAudioDevice() }
+  } catch { Out1 'ERR|nomic'; exit }
+  $line = '__PHRASES__'
   $txt = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
   $c = New-Object System.Speech.Recognition.Choices
   foreach ($p in ($txt -split "`n")) { if ($p.Trim().Length -gt 0) { $c.Add($p.Trim()) } }
@@ -768,6 +793,122 @@ try {
   }
 } catch { Out1 ('ERR|' + $_.Exception.Message) }
 """
+
+
+# ----------------------------------------------------------------------------------------------
+#  mikrofon: lista urzadzen i przechwytywanie (winmm) - test poziomu i wybor urzadzenia
+# ----------------------------------------------------------------------------------------------
+DEFAULT_MIC = "Windows default"
+
+
+def list_mics():
+    """Nazwy urządzeń wejściowych (winmm). Pusta lista poza Windows."""
+    if sys.platform != "win32":
+        return []
+    try:
+        w = ctypes.windll.winmm
+
+        class CAPS(ctypes.Structure):
+            _fields_ = [("wMid", ctypes.c_ushort), ("wPid", ctypes.c_ushort), ("ver", ctypes.c_uint),
+                        ("name", ctypes.c_wchar * 32), ("formats", ctypes.c_uint), ("ch", ctypes.c_ushort),
+                        ("res", ctypes.c_ushort)]
+        out = []
+        for i in range(w.waveInGetNumDevs()):
+            c = CAPS()
+            if w.waveInGetDevCapsW(i, ctypes.byref(c), ctypes.sizeof(c)) == 0:
+                out.append(c.name)
+        return out
+    except Exception as e:
+        dbg(f"list_mics blad: {e}")
+        return []
+
+
+class MicCapture:
+    """Przechwytuje dźwięk (16 kHz, 16 bit, mono) z wybranego mikrofonu; on_data(bytes) i poziom 0..1."""
+
+    def __init__(self, device_name=None, on_data=None):
+        self.device_name = device_name
+        self.on_data = on_data
+        self.level = 0.0
+        self.error = ""
+        self.running = False
+        self.thread = None
+
+    def start(self):
+        if sys.platform != "win32":
+            self.error = "Windows only"
+            return
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.running = False
+
+    def _run(self):
+        import array
+        try:
+            w = ctypes.windll.winmm
+
+            class FMT(ctypes.Structure):
+                _fields_ = [("tag", ctypes.c_ushort), ("ch", ctypes.c_ushort), ("rate", ctypes.c_uint),
+                            ("avg", ctypes.c_uint), ("align", ctypes.c_ushort), ("bits", ctypes.c_ushort),
+                            ("cb", ctypes.c_ushort)]
+
+            class HDR(ctypes.Structure):
+                _fields_ = [("data", ctypes.c_void_p), ("len", ctypes.c_uint), ("rec", ctypes.c_uint),
+                            ("user", ctypes.c_size_t), ("flags", ctypes.c_uint), ("loops", ctypes.c_uint),
+                            ("next", ctypes.c_void_p), ("res", ctypes.c_size_t)]
+            dev = 0xFFFFFFFF                      # WAVE_MAPPER = domyślne urządzenie
+            if self.device_name and self.device_name != DEFAULT_MIC:
+                names = list_mics()
+                if self.device_name in names:
+                    dev = names.index(self.device_name)
+            fmt = FMT(1, 1, 16000, 32000, 2, 16, 0)
+            h = ctypes.c_void_p()
+            r = w.waveInOpen(ctypes.byref(h), ctypes.c_uint(dev), ctypes.byref(fmt), 0, 0, 0)
+            if r != 0:
+                self.error = f"cannot open the microphone (code {r})"
+                return
+            n, size = 6, 3200                     # 6 buforów po 100 ms
+            bufs = [ctypes.create_string_buffer(size) for _ in range(n)]
+            hdrs = [HDR() for _ in range(n)]
+            for b, hd in zip(bufs, hdrs):
+                hd.data = ctypes.cast(b, ctypes.c_void_p).value
+                hd.len = size
+                w.waveInPrepareHeader(h, ctypes.byref(hd), ctypes.sizeof(hd))
+                w.waveInAddBuffer(h, ctypes.byref(hd), ctypes.sizeof(hd))
+            w.waveInStart(h)
+            while self.running:
+                got = False
+                for b, hd in zip(bufs, hdrs):
+                    if hd.flags & 1:                # WHDR_DONE
+                        got = True
+                        data = ctypes.string_at(b, hd.rec)
+                        if data:
+                            a = array.array("h")
+                            a.frombytes(data[:len(data) // 2 * 2])
+                            pk = max((abs(x) for x in a), default=0) / 32768.0
+                            self.level = max(pk, self.level * 0.6)
+                            if self.on_data:
+                                try:
+                                    self.on_data(data)
+                                except Exception:
+                                    self.running = False
+                        hd.rec = 0
+                        w.waveInAddBuffer(h, ctypes.byref(hd), ctypes.sizeof(hd))
+                if not got:
+                    time.sleep(0.02)
+            w.waveInReset(h)
+            for hd in hdrs:
+                w.waveInUnprepareHeader(h, ctypes.byref(hd), ctypes.sizeof(hd))
+            w.waveInClose(h)
+        except Exception as e:
+            self.error = str(e)
+            dbg(f"MicCapture blad: {e}")
+        finally:
+            self.running = False
+            self.level = 0.0
 
 
 def load_copilot():
@@ -806,6 +947,8 @@ class Copilot:
         self.method = "auto"              # auto / event / keys
         self.min_conf = 0.80
         self.ptt = False
+        self.mic_name = DEFAULT_MIC
+        self.cap = None
         self.ptt_ts = 0.0
         self.mute_until = 0.0
         self.last_heard = ""
@@ -840,26 +983,38 @@ class Copilot:
         if self.proc is not None:
             return
         if sys.platform != "win32":
-            self.status, self.status_msg = "error", "Rozpoznawanie mowy działa tylko w Windows."
+            self.status, self.status_msg = "error", "Speech recognition works on Windows only."
             return
-        self.status, self.status_msg = "starting", "uruchamiam rozpoznawanie mowy…"
+        self.status, self.status_msg = "starting", "starting speech recognition…"
         try:
-            enc = base64.b64encode(REC_SCRIPT.encode("utf-16-le")).decode("ascii")
+            phrases = "\n".join(sorted(self.map.keys()))
+            stream = bool(self.mic_name and self.mic_name != DEFAULT_MIC)
+            script = (REC_SCRIPT.replace("__STREAM__", "1" if stream else "0")
+                      .replace("__PHRASES__", base64.b64encode(phrases.encode("utf-8")).decode("ascii")))
+            enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self.proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NoLogo", "-NonInteractive", "-EncodedCommand", enc],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 creationflags=flags, text=True, encoding="utf-8")
-            phrases = "\n".join(sorted(self.map.keys()))
-            self.proc.stdin.write(base64.b64encode(phrases.encode("utf-8")).decode("ascii") + "\n")
-            self.proc.stdin.flush()
+            if stream:                    # wybrany mikrofon: dźwięk przekazujemy do rozpoznawania przez stdin
+                pin = self.proc.stdin.buffer
+
+                def feed(data, pin=pin):
+                    pin.write(data)
+                    pin.flush()
+                self.cap = MicCapture(self.mic_name, feed)
+                self.cap.start()
             threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
         except Exception as e:
             self.proc = None
-            self.status, self.status_msg = "error", f"nie można uruchomić: {e}"
+            self.status, self.status_msg = "error", f"cannot start: {e}"
             dbg(f"copilot start blad: {e}")
 
     def stop(self):
+        if self.cap is not None:
+            self.cap.stop()
+            self.cap = None
         p, self.proc = self.proc, None
         if p:
             try:
@@ -880,10 +1035,10 @@ class Copilot:
             pass
         self.q.put((time.time(), "EOF|" + str(id(proc))))
 
-    ERR_TEXT = {"norec": "Brak angielskiego rozpoznawania mowy. Windows: Ustawienia > Czas i język > Język i region > "
-                         "Dodaj język „English (United States)” (z pakietem „rozpoznawanie mowy”), potem uruchom ponownie.",
-                "nomic": "Brak dostępu do mikrofonu. Windows: Ustawienia > Prywatność > Mikrofon > pozwól aplikacjom "
-                         "klasycznym i ustaw domyślny mikrofon."}
+    ERR_TEXT = {"norec": "No English (US) speech recognition installed. Windows: Settings > Time & language > Language & region > "
+                         "Add a language > English (United States), with the 'speech recognition' feature. Then restart the app.",
+                "nomic": "Microphone not available. Windows: Settings > Privacy & security > Microphone > allow desktop apps, "
+                         "and make sure a default microphone is set (Settings > System > Sound > Input)."}
 
     def pump(self):
         """Wołać z wątku UI - obsługa wyników rozpoznawania."""
@@ -893,17 +1048,17 @@ class Copilot:
             except queue.Empty:
                 break
             if line == "READY":
-                self.status, self.status_msg = "listening", "słucham…"
-                self.say_log("rozpoznawanie mowy gotowe")
+                self.status, self.status_msg = "listening", "listening…"
+                self.say_log("speech recognition ready")
             elif line.startswith("ERR|"):
                 key = line[4:]
                 self.status = "error"
-                self.status_msg = self.ERR_TEXT.get(key, "błąd: " + key)
-                self.say_log("BŁĄD: " + self.status_msg)
+                self.status_msg = self.ERR_TEXT.get(key, "error: " + key)
+                self.say_log("ERROR: " + self.status_msg)
                 self.stop_keep_error()
             elif line.startswith("EOF|"):
                 if self.status in ("starting", "listening"):
-                    self.status, self.status_msg = "error", "rozpoznawanie mowy zakończyło pracę"
+                    self.status, self.status_msg = "error", "speech recognition stopped"
                     self.proc = None
             elif line.startswith("R|"):
                 try:
@@ -920,18 +1075,18 @@ class Copilot:
     def handle(self, text, conf, ts):
         self.last_heard = f"{text}  ({conf:.2f})"
         if ts < self.mute_until:
-            self.say_log(f"„{text}” pominięte (to mógł być głos drugiego pilota)")
+            self.say_log(f"'{text}' ignored (could be the co-pilot's own voice)")
             return
         if self.ptt and self.ptt_ts < ts - 2.0:
-            self.say_log(f"„{text}” pominięte (nie wciśnięto przycisku „mów”)")
+            self.say_log(f"'{text}' ignored (push-to-talk key not held)")
             return
         if conf < self.min_conf:
-            self.say_log(f"„{text}” za niska pewność {conf:.2f} < {self.min_conf:.2f}")
+            self.say_log(f"'{text}' confidence too low {conf:.2f} < {self.min_conf:.2f}")
             return
         cmd = self.map.get(text.strip().lower())
         if not cmd:
             return
-        self.say_log(f"słyszę: „{text}” ({conf:.2f})")
+        self.say_log(f"heard: '{text}' ({conf:.2f})")
         act = cmd.get("action")
         if act:
             fn = self.actions.get(act)
@@ -957,19 +1112,19 @@ class Copilot:
     def _keys(self, cmd):
         vks = parse_keys(cmd.get("keys"))
         if not vks:
-            self.say_log("brak (poprawnych) klawiszy dla komendy " + cmd.get("id", "?"))
+            self.say_log("no (valid) keys for command " + cmd.get("id", "?"))
             return False
         title = foreground_title()
         if "flight simulator" not in title.lower():
-            self.say_log(f"okno MSFS nie jest aktywne („{title[:40]}”) - klawisze NIE wysłane")
+            self.say_log(f"MSFS window is not active ('{title[:40]}') - keys NOT sent")
             return False
         send_keys(vks)
-        self.say_log("wysłano klawisze " + cmd["keys"])
+        self.say_log("sent keys " + cmd["keys"])
         return True
 
     def _event(self, cmd):
         ok = self.sim.send_event(cmd["event"], cmd.get("param"))
-        self.say_log(("wysłano zdarzenie " if ok else "NIE wysłano zdarzenia (brak połączenia) ") + cmd["event"])
+        self.say_log(("sent event " if ok else "event NOT sent (no connection) ") + cmd["event"])
         return ok
 
     def execute(self, cmd, method=None):
@@ -977,26 +1132,26 @@ class Copilot:
         done_by = None
         if method in ("auto", "event") and cmd.get("event"):
             if self._event(cmd):
-                done_by = "zdarzenie"
+                done_by = "event"
         if method == "auto" and cmd.get("keys"):
             res = self._verify(cmd, 2.0) if done_by else None
             if res is not True:            # zdarzenie nie zadziałało (lub nie da się tego sprawdzić) - klawisze
                 if cmd.get("verify") or not done_by:
                     if self._keys(cmd):
-                        done_by = "klawisze"
+                        done_by = "keys"
         elif method == "keys":
             if self._keys(cmd):
-                done_by = "klawisze"
+                done_by = "keys"
         res = self._verify(cmd, 3.0) if cmd.get("verify") else None
         if res is True:
-            self.say_log(f"✔ {cmd.get('label', cmd['id'])}: symulator potwierdza ({done_by})")
+            self.say_log(f"✔ {cmd.get('label', cmd['id'])}: confirmed by the sim ({done_by})")
         elif res is False:
-            self.say_log(f"✖ {cmd.get('label', cmd['id'])}: symulator NIE potwierdził stanu "
-                         "(Fenix może nie aktualizować tej zmiennej albo komenda nie działa)")
+            self.say_log(f"✖ {cmd.get('label', cmd['id'])}: the sim did NOT confirm the state "
+                         "(the aircraft may not update this variable, or the command does not work)")
         elif done_by:
-            self.say_log(f"▶ {cmd.get('label', cmd['id'])}: wysłano ({done_by}), bez możliwości sprawdzenia")
+            self.say_log(f"▶ {cmd.get('label', cmd['id'])}: sent ({done_by}), cannot be verified")
         else:
-            self.say_log(f"✖ {cmd.get('label', cmd['id'])}: nic nie wysłano")
+            self.say_log(f"✖ {cmd.get('label', cmd['id'])}: nothing was sent")
             return
         self.reply(cmd.get("reply"))
 
@@ -1059,14 +1214,18 @@ class CopilotWindow(tk.Toplevel):
         super().__init__(app)
         self.app = app
         self.cp = app.copilot
-        self.title("Drugi pilot – Fenix A320")
+        self.title("Co-pilot – Fenix A320")
         self.configure(bg=BG)
-        self.geometry("720x720")
+        self.geometry("720x820")
         self.minsize(640, 560)
         self._log_seen = 0
-        self.protocol("WM_DELETE_WINDOW", self.withdraw)
+        self.protocol("WM_DELETE_WINDOW", self._hide)
         self._build()
         self.after(200, self._tick)
+
+    def _hide(self):
+        self.stop_mic_test()
+        self.withdraw()
 
     def _btn(self, parent, text, cmd, primary=False):
         return tk.Button(parent, text=text, command=cmd, relief="flat", bd=0, cursor="hand2",
@@ -1085,12 +1244,12 @@ class CopilotWindow(tk.Toplevel):
 
         row = tk.Frame(self, bg=BG)
         row.pack(fill="x", padx=16, pady=4)
-        self.btn_listen = self._btn(row, "Włącz słuchanie", self.toggle, primary=True)
+        self.btn_listen = self._btn(row, "Start listening", self.toggle, primary=True)
         self.btn_listen.pack(side="left")
-        self._btn(row, "Wczytaj komendy z pliku", self.reload).pack(side="left", padx=8)
-        self._btn(row, "Otwórz folder", self.app.open_folder).pack(side="left")
+        self._btn(row, "Reload commands from file", self.reload).pack(side="left", padx=8)
+        self._btn(row, "Open folder", self.app.open_folder).pack(side="left")
 
-        self.heard = tk.Label(self, text="Ostatnio usłyszane: –", bg=BG, fg=SOFT, font=(FONT, 11), anchor="w")
+        self.heard = tk.Label(self, text="Last heard: –", bg=BG, fg=SOFT, font=(FONT, 11), anchor="w")
         self.heard.pack(fill="x", padx=16, pady=(6, 2))
 
         st = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
@@ -1100,40 +1259,110 @@ class CopilotWindow(tk.Toplevel):
         self.v_ptt = tk.BooleanVar(value=self.app.cfg.get("cp_ptt", False))
         self.v_call = tk.BooleanVar(value=self.app.cfg.get("cp_callouts", False))
         talk = hk_label(self.app.hotkeys_spec["talk"])
-        for txt, var in ((f"Mów tylko z wciśniętym {talk}", self.v_ptt), ("Automatyczne komunikaty (100 knots, positive rate)", self.v_call)):
+        for txt, var in ((f"Push-to-talk: speak only while holding {talk}", self.v_ptt), ("Automatic callouts (100 knots, positive rate)", self.v_call)):
             tk.Checkbutton(r1, text=txt, variable=var, command=self.apply, bg=CARD, fg=SOFT, selectcolor=BG,
                            activebackground=CARD, activeforeground=TEXT, font=(FONT, 9)).pack(side="left", padx=(0, 12))
         r2 = tk.Frame(st, bg=CARD)
         r2.pack(fill="x", padx=10, pady=(0, 8))
-        tk.Label(r2, text="Sposób sterowania:", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        tk.Label(r2, text="Control method:", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
         self.v_method = tk.StringVar(value=self.app.cfg.get("cp_method", "auto"))
-        for txt, val in (("auto (zdarzenie, potem klawisze)", "auto"), ("tylko zdarzenia SimConnect", "event"),
-                         ("tylko klawisze", "keys")):
+        for txt, val in (("auto (event, then keys)", "auto"), ("SimConnect events only", "event"),
+                         ("keys only", "keys")):
             tk.Radiobutton(r2, text=txt, value=val, variable=self.v_method, command=self.apply, bg=CARD, fg=SOFT,
                            selectcolor=BG, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9)).pack(side="left", padx=6)
         r3 = tk.Frame(st, bg=CARD)
         r3.pack(fill="x", padx=10, pady=(0, 8))
-        tk.Label(r3, text="Czułość (min. pewność):", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        tk.Label(r3, text="Sensitivity (min. confidence):", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
         self.v_conf = tk.IntVar(value=self.app.cfg.get("cp_conf", 80))
         tk.Scale(r3, from_=50, to=95, orient="horizontal", variable=self.v_conf, command=lambda v: self.apply(),
                  length=160, bg=CARD, fg=SOFT, troughcolor=BG, highlightthickness=0).pack(side="left", padx=8)
         self.v_cpvoice = tk.BooleanVar(value=self.app.cfg.get("cp_voice", True))
-        tk.Checkbutton(r3, text="Głos drugiego pilota", variable=self.v_cpvoice, command=self.apply, bg=CARD, fg=SOFT,
+        tk.Checkbutton(r3, text="Co-pilot voice", variable=self.v_cpvoice, command=self.apply, bg=CARD, fg=SOFT,
                        selectcolor=BG, activebackground=CARD, activeforeground=TEXT, font=(FONT, 9)).pack(side="left", padx=12)
 
-        tk.Label(self, text="Komendy (po angielsku) – przyciski testowe sprawdzają, na co reaguje Twój Fenix:",
+        mic = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        mic.pack(fill="x", padx=16, pady=6)
+        m1 = tk.Frame(mic, bg=CARD)
+        m1.pack(fill="x", padx=10, pady=(8, 4))
+        tk.Label(m1, text="Microphone:", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        self.v_mic = tk.StringVar(value=self.app.cfg.get("cp_mic", DEFAULT_MIC))
+        self.mic_cb = ttk.Combobox(m1, textvariable=self.v_mic, state="readonly", width=44,
+                                   values=[DEFAULT_MIC] + list_mics())
+        self.mic_cb.pack(side="left", padx=8)
+        self.mic_cb.bind("<<ComboboxSelected>>", lambda e: self.on_mic())
+        self._btn(m1, "Refresh", self.refresh_mics).pack(side="left")
+        m2 = tk.Frame(mic, bg=CARD)
+        m2.pack(fill="x", padx=10, pady=(0, 8))
+        self.btn_mic = self._btn(m2, "Test microphone", self.toggle_mic_test)
+        self.btn_mic.pack(side="left")
+        self.level = tk.Canvas(m2, width=260, height=16, bg=BG, highlightthickness=1, highlightbackground=BORDER)
+        self.level.pack(side="left", padx=10)
+        self._btn(m2, "Windows sound settings", self.open_sound).pack(side="left")
+        self.mic_msg = tk.Label(mic, text="Press 'Test microphone' and speak - the bar should move.", bg=CARD, fg=MUTED,
+                                font=(FONT, 8), anchor="w")
+        self.mic_msg.pack(fill="x", padx=10, pady=(0, 6))
+        self._test = None
+
+        tk.Label(self, text="Commands – the test buttons show what your aircraft reacts to:",
                  bg=BG, fg=MUTED, font=(FONT, 9), anchor="w").pack(fill="x", padx=16, pady=(6, 2))
         self.cmd_frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         self.cmd_frame.pack(fill="x", padx=16, pady=2)
         self._fill_cmds()
 
-        tk.Label(self, text="Dziennik:", bg=BG, fg=MUTED, font=(FONT, 9), anchor="w").pack(fill="x", padx=16, pady=(8, 2))
+        tk.Label(self, text="Log:", bg=BG, fg=MUTED, font=(FONT, 9), anchor="w").pack(fill="x", padx=16, pady=(8, 2))
         self.logbox = tk.Text(self, height=10, bg=CARD, fg=SOFT, relief="flat", font=("Consolas", 9), wrap="word",
                               highlightthickness=1, highlightbackground=BORDER)
         self.logbox.pack(fill="both", expand=True, padx=16, pady=(0, 6))
-        tk.Label(self, text="Klawisze do przypisania w MSFS (Opcje › Sterowanie › Klawiatura) – patrz plik "
-                            "Copilot_A320_Fenix.json w folderze Dokumenty\\MSFS Checklist. MSFS musi być aktywnym oknem.",
+        tk.Label(self, text="Key method: assign the keys in MSFS (Options > Controls > Keyboard) - see Copilot_A320_Fenix.json in "
+                            "Documents\\MSFS Checklist. The MSFS window must be active.",
                  bg=BG, fg=MUTED, font=(FONT, 8), wraplength=680, justify="left").pack(fill="x", padx=16, pady=(0, 10))
+
+    def refresh_mics(self):
+        self.mic_cb.config(values=[DEFAULT_MIC] + list_mics())
+
+    def on_mic(self):
+        self.stop_mic_test()
+        self.apply()
+        if self.cp.status in ("starting", "listening"):          # nowy mikrofon = restart rozpoznawania
+            self.cp.stop()
+            self.cp.start()
+
+    def open_sound(self):
+        try:
+            os.startfile("ms-settings:sound")
+        except Exception:
+            pass
+
+    def toggle_mic_test(self):
+        if self._test is not None and self._test.running:
+            self.stop_mic_test()
+            return
+        self._test = MicCapture(self.v_mic.get())
+        self._test.start()
+        self.btn_mic.config(text="Stop test")
+
+    def stop_mic_test(self):
+        if self._test is not None:
+            self._test.stop()
+            self._test = None
+        self.btn_mic.config(text="Test microphone")
+        self.level.delete("all")
+
+    def _draw_level(self):
+        t = self._test
+        if t is None:
+            return
+        if not t.running:
+            msg = t.error or "microphone stopped"
+            self.mic_msg.config(text="Test failed: " + msg, fg=AMBER)
+            self.stop_mic_test()
+            return
+        lv = min(1.0, t.level * 2.5)
+        self.level.delete("all")
+        self.level.create_rectangle(0, 0, int(260 * lv), 16, fill=OK_FG if lv < 0.85 else AMBER, width=0)
+        self.mic_msg.config(text=("Signal OK - the microphone works." if lv > 0.05 else
+                                  "No signal yet - speak, or check the selected device / Windows input volume."),
+                            fg=OK_FG if lv > 0.05 else MUTED)
 
     def _fill_cmds(self):
         for w in self.cmd_frame.winfo_children():
@@ -1144,17 +1373,17 @@ class CopilotWindow(tk.Toplevel):
             f.grid(row=i // 2, column=i % 2, sticky="ew", padx=8, pady=2)
             tk.Label(f, text=c["phrases"][0], bg=CARD, fg=TEXT, font=(FONT, 9, "bold"), width=17, anchor="w").pack(side="left")
             if c.get("event"):
-                tk.Button(f, text="zdarzenie", command=lambda c=c: self.test(c, "event"), relief="flat", bd=0, bg=BTN,
+                tk.Button(f, text="event", command=lambda c=c: self.test(c, "event"), relief="flat", bd=0, bg=BTN,
                           fg=SOFT, font=(FONT, 8), padx=6, cursor="hand2").pack(side="left", padx=2)
             if c.get("keys"):
-                tk.Button(f, text=f"klawisze ({hk_label(c['keys'])})", command=lambda c=c: self.test(c, "keys"), relief="flat",
+                tk.Button(f, text=f"keys ({hk_label(c['keys'])})", command=lambda c=c: self.test(c, "keys"), relief="flat",
                           bd=0, bg=BTN, fg=SOFT, font=(FONT, 8), padx=6, cursor="hand2").pack(side="left", padx=2)
         self.cmd_frame.grid_columnconfigure(0, weight=1)
         self.cmd_frame.grid_columnconfigure(1, weight=1)
 
     def test(self, cmd, how):
         if how == "keys":
-            self.cp.say_log("TEST klawiszy za 4 s - przełącz się na okno MSFS!")
+            self.cp.say_log("KEY TEST in 4 s - switch to the MSFS window now!")
             self.after(4000, lambda: threading.Thread(target=self.cp.execute, args=(cmd, "keys"), daemon=True).start())
         else:
             threading.Thread(target=self.cp.execute, args=(cmd, "event"), daemon=True).start()
@@ -1165,7 +1394,7 @@ class CopilotWindow(tk.Toplevel):
         self.cp.reload()
         self.app.refresh_names()
         self._fill_cmds()
-        self.cp.say_log(f"wczytano {len(self.cp.cmds)} komend")
+        self.cp.say_log(f"loaded {len(self.cp.cmds)} commands")
         if was:
             self.cp.start()
 
@@ -1178,19 +1407,20 @@ class CopilotWindow(tk.Toplevel):
     def apply(self):
         cfg = self.app.cfg
         cfg.update({"cp_ptt": self.v_ptt.get(), "cp_callouts": self.v_call.get(), "cp_method": self.v_method.get(),
-                    "cp_conf": self.v_conf.get(), "cp_voice": self.v_cpvoice.get()})
+                    "cp_conf": self.v_conf.get(), "cp_voice": self.v_cpvoice.get(), "cp_mic": self.v_mic.get()})
         save_settings(cfg)
         self.app.apply_copilot_settings()
 
     def _tick(self):
         try:
             cp = self.cp
-            txt = {"off": "● wyłączony", "starting": "● uruchamianie…", "listening": "● słucham…", "error": "● błąd"}[cp.status]
+            txt = {"off": "● off", "starting": "● starting…", "listening": "● listening…", "error": "● error"}[cp.status]
             if cp.status_msg and cp.status in ("error",):
                 txt += "\n" + cp.status_msg
+            self._draw_level()
             self.status.config(text=txt, fg={"listening": OK_FG, "error": AMBER}.get(cp.status, MUTED))
-            self.btn_listen.config(text="Wyłącz słuchanie" if cp.status in ("starting", "listening") else "Włącz słuchanie")
-            self.heard.config(text="Ostatnio usłyszane: " + (cp.last_heard or "–"))
+            self.btn_listen.config(text="Stop listening" if cp.status in ("starting", "listening") else "Start listening")
+            self.heard.config(text="Last heard: " + (cp.last_heard or "–"))
             if cp.log_n != self._log_seen:
                 self._log_seen = cp.log_n
                 self.logbox.delete("1.0", "end")
@@ -1200,7 +1430,7 @@ class CopilotWindow(tk.Toplevel):
             import traceback
             dbg("BLAD okno copilota: " + traceback.format_exc())
         finally:
-            self.after(250, self._tick)
+            self.after(100, self._tick)
 
 
 class App(tk.Tk):
@@ -1234,7 +1464,7 @@ class App(tk.Tk):
         self._last_render = None
 
         self._build()
-        self.load_file(self.cfg.get("file") or ("Ogolny_tlokowy_PL.json" if "Ogolny_tlokowy_PL.json" in list_checklists() else (list_checklists() or [""])[0]))
+        self.load_file(self.cfg.get("file") or ("General_piston_EN.json" if "General_piston_EN.json" in list_checklists() else (list_checklists() or [""])[0]))
         self.apply_settings()
         self.sim.start()
         self.after(100, self.tick)
@@ -1253,20 +1483,20 @@ class App(tk.Tk):
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=18, pady=(16, 6))
         tk.Label(top, text="MSFS Checklist", bg=BG, fg=TEXT, font=(FONT, 16, "bold")).pack(side="left")
-        self.conn_lbl = tk.Label(top, text="● brak połączenia z MSFS", bg=BG, fg=MUTED, font=(FONT, 10, "bold"))
+        self.conn_lbl = tk.Label(top, text="● not connected to MSFS", bg=BG, fg=MUTED, font=(FONT, 10, "bold"))
         self.conn_lbl.pack(side="right")
 
         # pasek wyboru listy
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", padx=18, pady=(0, 6))
-        tk.Label(bar, text="Lista:", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left")
+        tk.Label(bar, text="List:", bg=BG, fg=MUTED, font=(FONT, 10)).pack(side="left")
         self.file_var = tk.StringVar()
         self.file_cb = ttk.Combobox(bar, textvariable=self.file_var, state="readonly", width=34,
                                     values=list_checklists())
         self.file_cb.pack(side="left", padx=8)
         self.file_cb.bind("<<ComboboxSelected>>", lambda e: self.on_file())
-        self._btn(bar, "Otwórz folder z listami", self.open_folder).pack(side="right")
-        self._btn(bar, "Drugi pilot (A320)", self.open_copilot, primary=True).pack(side="right", padx=8)
+        self._btn(bar, "Open checklists folder", self.open_folder).pack(side="right")
+        self._btn(bar, "Co-pilot (A320)", self.open_copilot, primary=True).pack(side="right", padx=8)
 
         # podpowiedź fazy
         self.hint = tk.Label(self, text="", bg=ACCENT_BG, fg=ACCENT, font=(FONT, 11, "bold"), pady=8, anchor="w",
@@ -1288,11 +1518,11 @@ class App(tk.Tk):
         # przyciski
         row = tk.Frame(self, bg=BG)
         row.pack(fill="x", padx=18, pady=6)
-        self.btn_confirm = self._btn(row, f"Potwierdź  ({hk_label(self.hotkeys_spec['confirm'])})", self.on_confirm, primary=True)
+        self.btn_confirm = self._btn(row, f"Confirm  ({hk_label(self.hotkeys_spec['confirm'])})", self.on_confirm, primary=True)
         self.btn_confirm.pack(side="left", padx=(0, 6))
-        self._btn(row, f"Powtórz  ({hk_label(self.hotkeys_spec['repeat'])})", self.on_repeat).pack(side="left", padx=6)
-        self._btn(row, f"Pomiń  ({hk_label(self.hotkeys_spec['skip'])})", self.on_skip).pack(side="left", padx=6)
-        self._btn(row, "Zacznij od nowa", self.on_restart).pack(side="right")
+        self._btn(row, f"Repeat  ({hk_label(self.hotkeys_spec['repeat'])})", self.on_repeat).pack(side="left", padx=6)
+        self._btn(row, f"Skip  ({hk_label(self.hotkeys_spec['skip'])})", self.on_skip).pack(side="left", padx=6)
+        self._btn(row, "Restart list", self.on_restart).pack(side="right")
 
         # ustawienia
         st = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
@@ -1304,23 +1534,23 @@ class App(tk.Tk):
         self.v_skip = tk.BooleanVar(value=self.cfg.get("skip_satisfied", True))
         self.v_suggest = tk.BooleanVar(value=self.cfg.get("suggest", True))
         self.v_beep = tk.BooleanVar(value=self.cfg.get("beep", True))
-        for i, (txt, var) in enumerate((("Głos", self.v_voice), ("Czytaj też odpowiedzi", self.v_resp),
-                                        ("Pomijaj po cichu spełnione", self.v_skip),
-                                        ("Podpowiadaj listę", self.v_suggest), ("Dźwięk po odhaczeniu", self.v_beep))):
+        for i, (txt, var) in enumerate((("Voice", self.v_voice), ("Read responses too", self.v_resp),
+                                        ("Silently skip satisfied items", self.v_skip),
+                                        ("Suggest list", self.v_suggest), ("Beep on check", self.v_beep))):
             tk.Checkbutton(inner, text=txt, variable=var, command=self.apply_settings, bg=CARD, fg=SOFT,
                            selectcolor=BG, activebackground=CARD, activeforeground=TEXT,
                            font=(FONT, 9)).grid(row=0, column=i, sticky="w", padx=(0, 10))
         r2 = tk.Frame(st, bg=CARD)
         r2.pack(fill="x", padx=12, pady=(0, 10))
-        tk.Label(r2, text="Głośność", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        tk.Label(r2, text="Volume", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left")
         self.v_vol = tk.IntVar(value=self.cfg.get("volume", 100))
         tk.Scale(r2, from_=0, to=100, orient="horizontal", variable=self.v_vol, command=lambda v: self.apply_settings(),
                  length=130, bg=CARD, fg=SOFT, troughcolor=BG, highlightthickness=0, showvalue=False).pack(side="left", padx=6)
-        tk.Label(r2, text="Tempo", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(10, 0))
+        tk.Label(r2, text="Speed", bg=CARD, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(10, 0))
         self.v_rate = tk.IntVar(value=self.cfg.get("rate", 0))
         tk.Scale(r2, from_=-5, to=5, orient="horizontal", variable=self.v_rate, command=lambda v: self.apply_settings(),
                  length=110, bg=CARD, fg=SOFT, troughcolor=BG, highlightthickness=0, showvalue=False).pack(side="left", padx=6)
-        tk.Label(r2, text="Skróty:  {} potwierdź · {} powtórz · {} pomiń".format(*(hk_label(self.hotkeys_spec[k]) for k in ("confirm", "repeat", "skip"))), bg=CARD, fg=MUTED,
+        tk.Label(r2, text="Hotkeys:  {} confirm · {} repeat · {} skip".format(*(hk_label(self.hotkeys_spec[k]) for k in ("confirm", "repeat", "skip"))), bg=CARD, fg=MUTED,
                  font=(FONT, 9)).pack(side="right")
 
     # ---------- listy ----------
@@ -1340,7 +1570,7 @@ class App(tk.Tk):
             self.data = load_checklist(fname)
         except Exception as e:
             dbg(f"blad listy {fname}: {e}")
-            self.title_lbl.config(text=f"Błąd listy: {e}")
+            self.title_lbl.config(text=f"Checklist error: {e}")
             return
         self.file_var.set(fname)
         self.cfg["file"] = fname
@@ -1366,7 +1596,7 @@ class App(tk.Tk):
             row.grid_columnconfigure(c, weight=1)
         self.runner.phase = None
         self.runner.finished = False
-        self.title_lbl.config(text="Wybierz listę powyżej albo poczekaj na podpowiedź")
+        self.title_lbl.config(text="Pick a list above, or wait for a suggestion")
         self._render(force=True)
 
     def refresh_names(self):
@@ -1385,6 +1615,7 @@ class App(tk.Tk):
         cp.min_conf = self.cfg.get("cp_conf", 80) / 100.0
         cp.ptt = bool(self.cfg.get("cp_ptt", False))
         cp.callouts = bool(self.cfg.get("cp_callouts", False))
+        cp.mic_name = self.cfg.get("cp_mic", DEFAULT_MIC)
         self.cp_speaker.enabled = bool(self.cfg.get("cp_voice", True))
         self.cp_speaker.configure(volume=self.cfg.get("volume", 100))
 
@@ -1445,7 +1676,7 @@ class App(tk.Tk):
         if r.phase is None:
             return
         done_n = sum(1 for s in r.status if s != r.PENDING)
-        self.title_lbl.config(text=f"{r.phase['name']}   ·   {done_n}/{len(r.status)}" + ("   ✓ gotowe" if r.finished else ""))
+        self.title_lbl.config(text=f"{r.phase['name']}   ·   {done_n}/{len(r.status)}" + ("   ✓ done" if r.finished else ""))
         for i, item in enumerate(r.phase["items"]):
             stt = r.status[i]
             is_cur = (i == r.cur and r.active())
@@ -1460,7 +1691,7 @@ class App(tk.Tk):
                      font=(FONT, 12, "bold" if is_cur else "normal"), anchor="w").pack(side="left")
             chk = item.get("check")
             watched = bool(chk and self.sim.avail.get(chk.get("var")))
-            tag = "automatycznie" if (stt == "auto") else ("sprawdzane w symulatorze" if watched and stt == "pending" else "")
+            tag = "automatic" if (stt == "auto") else ("checked in sim" if watched and stt == "pending" else "")
             tk.Label(row, text=item.get("response", ""), bg=bg, fg=SOFT, font=(FONT, 11)).pack(side="right", padx=12)
             if tag:
                 tk.Label(row, text=tag, bg=bg, fg=MUTED, font=(FONT, 8)).pack(side="right", padx=4)
@@ -1479,9 +1710,9 @@ class App(tk.Tk):
         st = self.sim.state
         # połączenie
         if self.sim.connected and st and any(v is not None for v in st.values()):
-            self.conn_lbl.config(text="● połączono z MSFS", fg=OK_FG)
+            self.conn_lbl.config(text="● connected to MSFS", fg=OK_FG)
         else:
-            self.conn_lbl.config(text="● brak połączenia z MSFS", fg=MUTED)
+            self.conn_lbl.config(text="● not connected to MSFS", fg=MUTED)
         # odhaczanie
         self.runner.update(st)
         # podpowiedź fazy
@@ -1497,7 +1728,7 @@ class App(tk.Tk):
         if self.suggest and self.data:
             ph = next((p for p in self.data["phases"] if p["id"] == self.suggest), None)
             if ph and not self.runner.active():
-                self.hint.config(text=f"Podpowiedź: lista „{ph['name']}” – naciśnij {hk_label(self.hotkeys_spec['confirm'])}, aby zacząć")
+                self.hint.config(text=f"Suggestion: list \"{ph['name']}\" - press {hk_label(self.hotkeys_spec['confirm'])} to start")
                 if not self.hint_visible:
                     self.hint.pack(fill="x", padx=18, pady=(0, 6), before=self.phase_bar)
                     self.hint_visible = True
