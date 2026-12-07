@@ -28,7 +28,7 @@ try:
 except Exception:          # brak biblioteki (np. w testach) - aplikacja wystartuje bez symulatora
     AircraftEvents = AircraftRequests = SimConnect = None
 
-VERSION = "3"
+VERSION = "4"
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "MSFS Checklist")
 SETTINGS_PATH = os.path.join(SAVE_DIR, "settings.json")
 POLL_S = 0.35            # co ile sekund odczytujemy stan samolotu
@@ -1246,8 +1246,9 @@ class CopilotWindow(tk.Toplevel):
         row.pack(fill="x", padx=16, pady=4)
         self.btn_listen = self._btn(row, "Start listening", self.toggle, primary=True)
         self.btn_listen.pack(side="left")
-        self._btn(row, "Reload commands from file", self.reload).pack(side="left", padx=8)
-        self._btn(row, "Open folder", self.app.open_folder).pack(side="left")
+        self._btn(row, "Test co-pilot voice", self.test_voice).pack(side="left", padx=8)
+        self._btn(row, "Reload commands from file", self.reload).pack(side="left")
+        self._btn(row, "Open folder", self.app.open_folder).pack(side="left", padx=8)
 
         self.heard = tk.Label(self, text="Last heard: –", bg=BG, fg=SOFT, font=(FONT, 11), anchor="w")
         self.heard.pack(fill="x", padx=16, pady=(6, 2))
@@ -1316,6 +1317,13 @@ class CopilotWindow(tk.Toplevel):
         tk.Label(self, text="Key method: assign the keys in MSFS (Options > Controls > Keyboard) - see Copilot_A320_Fenix.json in "
                             "Documents\\MSFS Checklist. The MSFS window must be active.",
                  bg=BG, fg=MUTED, font=(FONT, 8), wraplength=680, justify="left").pack(fill="x", padx=16, pady=(0, 10))
+
+    def test_voice(self):
+        if not self.v_cpvoice.get():
+            self.v_cpvoice.set(True)
+            self.apply()
+        self.cp.reply("Co-pilot voice check. I am ready.")
+        self.cp.say_log("voice test played - if you heard nothing, check the Windows output device and the Volume slider")
 
     def refresh_mics(self):
         self.mic_cb.config(values=[DEFAULT_MIC] + list_mics())
@@ -1442,6 +1450,10 @@ class App(tk.Tk):
         self.minsize(640, 520)
         ensure_default_files()
         self.cfg = load_settings()
+        if self.cfg.get("ui_ver", 0) < 4:               # po aktualizacji wróć do angielskiej listy
+            self.cfg["file"] = "General_piston_EN.json"
+            self.cfg["ui_ver"] = 4
+            save_settings(self.cfg)
         self.speaker = Speaker()
         self.cp_speaker = Speaker()
         self.cp_speaker.lang = "en-US"
@@ -1523,6 +1535,7 @@ class App(tk.Tk):
         self._btn(row, f"Repeat  ({hk_label(self.hotkeys_spec['repeat'])})", self.on_repeat).pack(side="left", padx=6)
         self._btn(row, f"Skip  ({hk_label(self.hotkeys_spec['skip'])})", self.on_skip).pack(side="left", padx=6)
         self._btn(row, "Restart list", self.on_restart).pack(side="right")
+        self._btn(row, "Test voice", self.test_voice).pack(side="right", padx=6)
 
         # ustawienia
         st = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
@@ -1601,6 +1614,13 @@ class App(tk.Tk):
 
     def refresh_names(self):
         self.sim.set_names(list(getattr(self, "_names", [])) + self.copilot.all_vars())
+
+    def test_voice(self):
+        if not self.v_voice.get():
+            self.v_voice.set(True)
+            self.apply_settings()
+        en = self.data.get("lang", "pl") != "pl" if self.data else True
+        self.speaker.say("Voice test. Checklist voice is working." if en else "Test głosu. Głos listy kontrolnej działa.")
 
     def open_copilot(self):
         if self.cp_win is None or not self.cp_win.winfo_exists():
