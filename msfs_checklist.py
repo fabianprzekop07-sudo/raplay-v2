@@ -28,7 +28,7 @@ try:
 except Exception:          # brak biblioteki (np. w testach) - aplikacja wystartuje bez symulatora
     AircraftEvents = AircraftRequests = SimConnect = None
 
-VERSION = "4"
+VERSION = "5"
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "MSFS Checklist")
 SETTINGS_PATH = os.path.join(SAVE_DIR, "settings.json")
 POLL_S = 0.35            # co ile sekund odczytujemy stan samolotu
@@ -154,6 +154,117 @@ def build_default(lang):
     return {"name": title, "lang": lang, "phases": phases}
 
 
+# ----------------------------------------------------------------------------------------------
+#  Cessna 152 (WB-Sim) - lista wg standardowej instrukcji C152 (Normal Procedures)
+#  pozycja: (challenge, response, zmienna, operator, wartość)
+# ----------------------------------------------------------------------------------------------
+C152_PHASES = [
+    ("before_start", "Before start", [
+        ("Preflight inspection", "complete", None, None, None),
+        ("Control lock", "removed", None, None, None),
+        ("Seats, belts, harnesses", "adjusted and locked", None, None, None),
+        ("Fuel shutoff valve", "on", None, None, None),
+        ("Radios, electrical equipment", "off", "AVIONICS_MASTER_SWITCH", "<", 0.5),
+        ("Circuit breakers", "checked in", None, None, None),
+        ("Brakes", "test and hold", None, None, None),
+        ("Mixture", "rich", "GENERAL_ENG_MIXTURE_LEVER_POSITION_1", ">", 90),
+        ("Carburetor heat", "cold", None, None, None),
+        ("Primer", "as required", None, None, None),
+        ("Throttle", "open quarter inch", None, None, None),
+        ("Master switch", "on", "ELECTRICAL_MASTER_BATTERY", ">", 0.5),
+        ("Beacon", "on", "LIGHT_BEACON", ">", 0.5),
+        ("Propeller area", "clear", None, None, None),
+        ("Ignition switch", "start", "GENERAL_ENG_COMBUSTION_1", ">", 0.5),
+    ]),
+    ("after_start", "After start", [
+        ("Engine", "running", "GENERAL_ENG_COMBUSTION_1", ">", 0.5),
+        ("Oil pressure", "in the green", None, None, None),
+        ("Ammeter", "checked", None, None, None),
+        ("Navigation lights", "as required", None, None, None),
+        ("Radios", "on and set", "AVIONICS_MASTER_SWITCH", ">", 0.5),
+    ]),
+    ("before_taxi", "Taxi", [
+        ("Parking brake", "released", "BRAKE_PARKING_POSITION", "<", 0.5),
+        ("Brakes", "checked", None, None, None),
+        ("Flight instruments", "checked", None, None, None),
+        ("Taxi light", "as required", None, None, None),
+    ]),
+    ("before_takeoff", "Before takeoff", [
+        ("Parking brake", "set", "BRAKE_PARKING_POSITION", ">", 0.5),
+        ("Cabin doors", "closed and latched", None, None, None),
+        ("Flight controls", "free and correct", None, None, None),
+        ("Flight instruments", "set", None, None, None),
+        ("Fuel shutoff valve", "on", None, None, None),
+        ("Mixture", "rich", "GENERAL_ENG_MIXTURE_LEVER_POSITION_1", ">", 90),
+        ("Elevator trim", "takeoff", None, None, None),
+        ("Throttle", "seventeen hundred rpm", None, None, None),
+        ("Magnetos", "checked, max drop 125, differential 50", None, None, None),
+        ("Carburetor heat", "checked", None, None, None),
+        ("Engine instruments and ammeter", "checked", None, None, None),
+        ("Suction gauge", "checked", None, None, None),
+        ("Throttle", "1000 rpm or less", None, None, None),
+        ("Radios", "set", None, None, None),
+        ("Strobe lights", "on", "LIGHT_STROBE", ">", 0.5),
+        ("Wing flaps", "set for takeoff", None, None, None),
+        ("Parking brake", "released", "BRAKE_PARKING_POSITION", "<", 0.5),
+    ]),
+    ("after_takeoff", "Takeoff and climb", [
+        ("Wing flaps", "up", "FLAPS_HANDLE_PERCENT", "<", 5),
+        ("Throttle", "full open", None, None, None),
+        ("Climb speed", "70 to 80 knots", None, None, None),
+        ("Carburetor heat", "cold", None, None, None),
+    ]),
+    ("cruise", "Cruise", [
+        ("Power", "2100 to 2700 rpm", None, None, None),
+        ("Elevator trim", "adjusted", None, None, None),
+        ("Mixture", "lean as required", None, None, None),
+        ("Engine instruments", "monitored", None, None, None),
+    ]),
+    ("descent", "Descent", [
+        ("Fuel quantity", "checked", None, None, None),
+        ("Altimeter", "set", None, None, None),
+        ("Mixture", "rich", "GENERAL_ENG_MIXTURE_LEVER_POSITION_1", ">", 90),
+        ("Carburetor heat", "as required", None, None, None),
+    ]),
+    ("before_landing", "Before landing", [
+        ("Seats, belts, harnesses", "secured", None, None, None),
+        ("Mixture", "rich", "GENERAL_ENG_MIXTURE_LEVER_POSITION_1", ">", 90),
+        ("Carburetor heat", "on", None, None, None),
+        ("Landing light", "on", "LIGHT_LANDING", ">", 0.5),
+        ("Airspeed", "60 to 70 knots", None, None, None),
+        ("Wing flaps", "as desired, below 85 knots", None, None, None),
+    ]),
+    ("after_landing", "After landing", [
+        ("Wing flaps", "up", "FLAPS_HANDLE_PERCENT", "<", 5),
+        ("Carburetor heat", "cold", None, None, None),
+        ("Landing light", "off", "LIGHT_LANDING", "<", 0.5),
+        ("Strobe lights", "off", "LIGHT_STROBE", "<", 0.5),
+    ]),
+    ("shutdown", "Shutdown", [
+        ("Parking brake", "set", "BRAKE_PARKING_POSITION", ">", 0.5),
+        ("Throttle", "idle", "GENERAL_ENG_THROTTLE_LEVER_POSITION_1", "<", 10),
+        ("Radios, electrical equipment", "off", "AVIONICS_MASTER_SWITCH", "<", 0.5),
+        ("Mixture", "idle cut off", "GENERAL_ENG_MIXTURE_LEVER_POSITION_1", "<", 10),
+        ("Ignition switch", "off", "GENERAL_ENG_COMBUSTION_1", "<", 0.5),
+        ("Master switch", "off", "ELECTRICAL_MASTER_BATTERY", "<", 0.5),
+        ("Control lock", "installed", None, None, None),
+    ]),
+]
+
+
+def build_c152():
+    phases = []
+    for pid, name, items in C152_PHASES:
+        out = []
+        for ch, rs, var, op, val in items:
+            e = {"challenge": ch, "response": rs}
+            if var:
+                e["check"] = {"var": var, "op": op, "value": val}
+            out.append(e)
+        phases.append({"id": pid, "name": name, "items": out})
+    return {"name": "Cessna 152 (WB-Sim)", "lang": "en", "phases": phases}
+
+
 def ensure_default_files():
     os.makedirs(SAVE_DIR, exist_ok=True)
     for lang, fname in (("pl", "Ogolny_tlokowy_PL.json"), ("en", "General_piston_EN.json")):
@@ -161,13 +272,17 @@ def ensure_default_files():
         if not os.path.exists(p):
             with open(p, "w", encoding="utf-8") as f:
                 json.dump(build_default(lang), f, ensure_ascii=False, indent=2)
+    p = os.path.join(SAVE_DIR, "Cessna_152_WBSim_EN.json")
+    if not os.path.exists(p):
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(build_c152(), f, ensure_ascii=False, indent=2)
 
 
 def list_checklists():
     out = []
     try:
         for fn in sorted(os.listdir(SAVE_DIR)):
-            if fn.lower().endswith(".json") and fn.lower() != "settings.json":
+            if fn.lower().endswith(".json") and fn.lower() != "settings.json" and not fn.lower().startswith("copilot"):
                 out.append(fn)
     except OSError:
         pass
@@ -698,7 +813,7 @@ COPILOT_PATH = os.path.join(SAVE_DIR, "Copilot_A320_Fenix.json")
 # Domyślne klawisze dla MSFS: Ctrl+Shift+F1..F12 oraz Ctrl+Alt+F1..F5 - trzeba je przypisać w
 # MSFS: Opcje > Sterowanie > Klawiatura  (patrz opis w oknie "Drugi pilot").
 DEFAULT_COPILOT = {
-    "version": 1,
+    "version": 2,
     "commands": [
         {"id": "gear_down", "label": "Gear down", "phrases": ["gear down", "landing gear down"],
          "event": "GEAR_DOWN", "keys": "ctrl+shift+f1", "reply": "Gear down",
@@ -733,11 +848,11 @@ DEFAULT_COPILOT = {
          "event": "STROBES_ON", "keys": "ctrl+shift+f10", "reply": "Strobes on"},
         {"id": "strobe_off", "label": "Strobes off", "phrases": ["strobes off", "strobe lights off"],
          "event": "STROBES_OFF", "keys": "ctrl+shift+f11", "reply": "Strobes off"},
-        {"id": "cl_confirm", "label": "Checklist: confirm", "phrases": ["checklist confirmed", "checklist check"],
+        {"id": "cl_confirm", "label": "Checklist: confirm", "phrases": ["checklist confirmed", "checklist check", "checked", "check", "set", "done", "confirmed", "roger", "next"],
          "action": "confirm", "reply": ""},
-        {"id": "cl_repeat", "label": "Checklist: repeat", "phrases": ["checklist repeat", "say again"],
+        {"id": "cl_repeat", "label": "Checklist: repeat", "phrases": ["checklist repeat", "say again", "repeat"],
          "action": "repeat", "reply": ""},
-        {"id": "cl_skip", "label": "Checklist: skip", "phrases": ["checklist skip"],
+        {"id": "cl_skip", "label": "Checklist: skip", "phrases": ["checklist skip", "skip"],
          "action": "skip", "reply": ""},
     ],
 }
@@ -914,7 +1029,20 @@ class MicCapture:
 def load_copilot():
     try:
         os.makedirs(SAVE_DIR, exist_ok=True)
-        if not os.path.exists(COPILOT_PATH):
+        old = None
+        if os.path.exists(COPILOT_PATH):
+            try:
+                with open(COPILOT_PATH, encoding="utf-8") as f:
+                    old = json.load(f).get("version", 1)
+            except Exception:
+                old = 1
+            if old < DEFAULT_COPILOT["version"]:          # starsza wersja pliku: zachowaj kopię i zapisz nową
+                try:
+                    os.replace(COPILOT_PATH, COPILOT_PATH + ".old")
+                except OSError:
+                    pass
+                old = None
+        if old is None:
             with open(COPILOT_PATH, "w", encoding="utf-8") as f:
                 json.dump(DEFAULT_COPILOT, f, ensure_ascii=False, indent=2)
     except Exception:
@@ -949,6 +1077,7 @@ class Copilot:
         self.ptt = False
         self.mic_name = DEFAULT_MIC
         self.cap = None
+        self.extra = []
         self.ptt_ts = 0.0
         self.mute_until = 0.0
         self.last_heard = ""
@@ -969,6 +1098,19 @@ class Copilot:
         for c in self.cmds:
             for p in c.get("phrases", []):
                 self.map[str(p).strip().lower()] = c
+        for c in self.extra:                                 # frazy z aktualnej listy (nie nadpisują komend)
+            for p in c.get("phrases", []):
+                self.map.setdefault(str(p).strip().lower(), c)
+
+    def set_extra(self, extra):
+        """Dodatkowe frazy zależne od wczytanej listy; restartuje rozpoznawanie, jeśli działa."""
+        if [e.get("phrases") for e in extra] == [e.get("phrases") for e in self.extra]:
+            return
+        self.extra = extra
+        self.reload()
+        if self.status in ("starting", "listening"):
+            self.stop()
+            self.start()
 
     def all_vars(self):
         v = set(COPILOT_VARS)
@@ -1089,9 +1231,14 @@ class Copilot:
         self.say_log(f"heard: '{text}' ({conf:.2f})")
         act = cmd.get("action")
         if act:
-            fn = self.actions.get(act)
-            if fn:
-                fn()
+            if act.startswith("start:"):
+                fn = self.actions.get("start")
+                if fn:
+                    fn(act[6:])
+            else:
+                fn = self.actions.get(act)
+                if fn:
+                    fn()
             return
         threading.Thread(target=self.execute, args=(cmd,), daemon=True).start()
 
@@ -1463,10 +1610,11 @@ class App(tk.Tk):
                 self.hotkeys_spec[k] = v
         self.hotkeys = {k: parse_keys(v) for k, v in self.hotkeys_spec.items()}
         self.cp_win = None
-        self.runner = Runner(self.speaker.say, beep if self.cfg.get("beep", True) else None)
+        self.runner = Runner(self.say_checklist, beep if self.cfg.get("beep", True) else None)
         self.detector = PhaseDetector()
         self.sim = SimReader()
-        self.copilot = Copilot(self.cp_speaker, self.sim, {"confirm": self.on_confirm, "repeat": self.on_repeat, "skip": self.on_skip})
+        self.copilot = Copilot(self.cp_speaker, self.sim, {"confirm": self.on_confirm, "repeat": self.on_repeat, "skip": self.on_skip,
+                                                          "start": self.start_by_id})
         self.apply_copilot_settings()
         self.data = None
         self.suggest = None                 # id podpowiedzianej fazy
@@ -1536,6 +1684,8 @@ class App(tk.Tk):
         self._btn(row, f"Skip  ({hk_label(self.hotkeys_spec['skip'])})", self.on_skip).pack(side="left", padx=6)
         self._btn(row, "Restart list", self.on_restart).pack(side="right")
         self._btn(row, "Test voice", self.test_voice).pack(side="right", padx=6)
+        self.btn_voice = self._btn(row, "Voice control: OFF", self.toggle_voice_control)
+        self.btn_voice.pack(side="right", padx=6)
 
         # ustawienia
         st = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
@@ -1591,6 +1741,7 @@ class App(tk.Tk):
         names = [it["check"]["var"] for ph in self.data["phases"] for it in ph["items"] if it.get("check")]
         self._names = names
         self.refresh_names()
+        self.update_voice_extras()
         self.speaker.configure(lang="pl-PL" if self.data.get("lang", "pl") == "pl" else "en-US")
         self.detector.reset()
         self.suggest = None
@@ -1611,6 +1762,42 @@ class App(tk.Tk):
         self.runner.finished = False
         self.title_lbl.config(text="Pick a list above, or wait for a suggestion")
         self._render(force=True)
+
+    def say_checklist(self, text):
+        """Głos listy; w czasie mówienia wyciszamy rozpoznawanie, żeby nie słyszało samo siebie."""
+        self.copilot.mute_until = time.time() + 0.6 + 0.07 * len(text or "")
+        self.speaker.say(text)
+
+    def start_by_id(self, pid):
+        ph = next((p for p in (self.data or {}).get("phases", []) if p["id"] == pid), None)
+        if ph:
+            self.start_phase(ph)
+
+    def toggle_voice_control(self):
+        cp = self.copilot
+        if cp.status in ("starting", "listening"):
+            cp.stop()
+        else:
+            cp.start()
+
+    def update_voice_extras(self):
+        """Frazy głosowe z aktualnej listy: nazwy list i odpowiedzi (tylko angielskie listy)."""
+        extra = []
+        if self.data and self.data.get("lang", "pl") == "en":
+            import re
+            for ph in self.data["phases"]:
+                nm = " ".join(re.sub(r"[^a-z' ]", " ", ph["name"].lower()).split())
+                extra.append({"phrases": [f"{nm} checklist"], "action": "start:" + ph["id"]})
+            resp = set()
+            for ph in self.data["phases"]:
+                for it in ph["items"]:
+                    r = re.sub(r"[^a-z' ]", " ", str(it.get("response", "")).lower())
+                    r = " ".join(r.split())
+                    if r and len(r) <= 40 and not any(ch.isdigit() for ch in str(it.get("response", ""))):
+                        resp.add(r)
+            if resp:
+                extra.append({"phrases": sorted(resp), "action": "confirm"})
+        self.copilot.set_extra(extra)
 
     def refresh_names(self):
         self.sim.set_names(list(getattr(self, "_names", [])) + self.copilot.all_vars())
@@ -1767,6 +1954,10 @@ class App(tk.Tk):
         if combo_down(self.hotkeys["talk"]):
             self.copilot.ptt_ts = time.time()
         self.copilot.pump()
+        stt = self.copilot.status
+        self.btn_voice.config(text={"off": "Voice control: OFF", "starting": "Voice control: starting…",
+                                    "listening": "Voice control: ON", "error": "Voice control: ERROR (see Co-pilot)"}[stt],
+                              fg=OK_FG if stt == "listening" else (AMBER if stt == "error" else TEXT))
         self.copilot.update_callouts(st)
         self._render()
 
