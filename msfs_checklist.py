@@ -27,8 +27,12 @@ try:
     from SimConnect import AircraftEvents, AircraftRequests, SimConnect
 except Exception:          # brak biblioteki (np. w testach) - aplikacja wystartuje bez symulatora
     AircraftEvents = AircraftRequests = SimConnect = None
+try:
+    import vosk                    # wbudowane, offline rozpoznawanie mowy (bez instalowania czegokolwiek w Windows)
+except Exception:
+    vosk = None
 
-VERSION = "6"
+VERSION = "8"
 SAVE_DIR = os.path.join(os.path.expanduser("~"), "Documents", "MSFS Checklist")
 SETTINGS_PATH = os.path.join(SAVE_DIR, "settings.json")
 POLL_S = 0.35            # co ile sekund odczytujemy stan samolotu
@@ -885,7 +889,11 @@ public class StdinStream : Stream {
 }
 "@
   }
-  $ci = New-Object System.Globalization.CultureInfo('en-US')
+  $ci = $null
+  $inst = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+  foreach ($r in $inst) { if ($r.Culture.Name -eq 'en-US') { $ci = $r.Culture } }
+  if ($ci -eq $null) { foreach ($r in $inst) { if ($r.Culture.TwoLetterISOLanguageName -eq 'en') { $ci = $r.Culture } } }
+  if ($ci -eq $null) { Out1 'ERR|norec'; exit }
   try { $e = New-Object System.Speech.Recognition.SpeechRecognitionEngine($ci) } catch { Out1 'ERR|norec'; exit }
   try {
     if ($stream -eq '1') {
@@ -1026,6 +1034,20 @@ class MicCapture:
             self.level = 0.0
 
 
+def find_vosk_model():
+    """Folder z modelem Vosk (wbudowany w .exe albo obok programu / w Dokumentach)."""
+    cands = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cands.append(os.path.join(base, "vosk-model"))
+    cands.append(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "vosk-model"))
+    cands.append(os.path.join(SAVE_DIR, "vosk-model"))
+    for c in cands:
+        if os.path.isdir(os.path.join(c, "am")):
+            return c
+    return None
+
+
 def load_copilot():
     try:
         os.makedirs(SAVE_DIR, exist_ok=True)
@@ -1121,11 +1143,16 @@ class Copilot:
         return sorted(v)
 
     # ---- rozpoznawanie ----
+    _model = None
+
     def start(self):
-        if self.proc is not None:
+        if self.proc is not None or self.status in ("starting", "listening"):
             return
         if sys.platform != "win32":
             self.status, self.status_msg = "error", "Speech recognition works on Windows only."
+            return
+        if vosk is not None and find_vosk_model():           # preferowane: wbudowany silnik offline
+            self._start_vosk()
             return
         self.status, self.status_msg = "starting", "starting speech recognition…"
         try:
@@ -1154,7 +1181,62 @@ class Copilot:
             self.status, self.status_msg = "error", f"cannot start: {e}"
             dbg(f"copilot start blad: {e}")
 
+    def _start_vosk(self):
+        self.status, self.status_msg = "starting", "loading the built-in speech model…"
+        self._gen = getattr(self, "_gen", 0) + 1
+        gen = self._gen
+        path = find_vosk_model()
+        phrases = sorted(self.map.keys())
+        threading.Thread(target=self._vosk_run, args=(gen, path, phrases), daemon=True).start()
+
+    def _vosk_run(self, gen, path, phrases):
+        try:
+            if Copilot._model is None:
+                try:
+                    vosk.SetLogLevel(-1)
+                except Exception:
+                    pass
+                Copilot._model = vosk.Model(path)
+            rec = vosk.KaldiRecognizer(Copilot._model, 16000, json.dumps(phrases + ["[unk]"]))
+            try:
+                rec.SetWords(True)
+            except Exception:
+                pass
+            audio = queue.Queue(maxsize=200)
+
+            def feed(data):
+                if self._gen != gen:
+                    raise RuntimeError("stopped")
+                try:
+                    audio.put_nowait(data)
+                except queue.Full:
+                    pass
+            cap = MicCapture(self.mic_name, feed)
+            self.cap = cap
+            cap.start()
+            self.q.put((time.time(), "READY"))
+            self.q.put((time.time(), "PS|engine: built-in offline recognizer (Vosk)"))
+            while self._gen == gen:
+                try:
+                    data = audio.get(timeout=0.5)
+                except queue.Empty:
+                    if not cap.running and self._gen == gen:
+                        self.q.put((time.time(), "ERR|" + ("nomic" if not cap.error else "mic: " + cap.error)))
+                        return
+                    continue
+                if rec.AcceptWaveform(data):
+                    res = json.loads(rec.Result())
+                    text = (res.get("text") or "").strip()
+                    if text and text != "[unk]":
+                        confs = [w.get("conf", 1.0) for w in (res.get("result") or []) if isinstance(w, dict)]
+                        conf = sum(confs) / len(confs) if confs else 0.9
+                        self.q.put((time.time(), f"R|{conf:.3f}|{text}"))
+        except Exception as e:
+            if self._gen == gen:
+                self.q.put((time.time(), "ERR|" + str(e)[:160]))
+
     def stop(self):
+        self._gen = getattr(self, "_gen", 0) + 1
         if self.cap is not None:
             self.cap.stop()
             self.cap = None
@@ -1188,7 +1270,7 @@ class Copilot:
         self.q.put((time.time(), "EOF|" + str(id(proc))))
 
     ERR_TEXT = {"norec": "No English (US) speech recognition installed. Windows: Settings > Time & language > Language & region > "
-                         "Add a language > English (United States), with the 'speech recognition' feature. Then restart the app.",
+                         "Add a language > English (United States), with the 'speech recognition' feature. Then restart the PC and the app.",
                 "nomic": "Microphone not available. Windows: Settings > Privacy & security > Microphone > allow desktop apps, "
                          "and make sure a default microphone is set (Settings > System > Sound > Input)."}
 
